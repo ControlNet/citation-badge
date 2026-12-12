@@ -29,6 +29,8 @@ class MultiProfileCliTest(unittest.TestCase):
         timeout=180,
         extra_args=(),
         openalex_requests=None,
+        badge_handler=None,
+        badge_requests=None,
     ):
         temp_dir = workdir or tempfile.mkdtemp(prefix="citation-badge-test-")
         old_cwd = os.getcwd()
@@ -72,8 +74,15 @@ class MultiProfileCliTest(unittest.TestCase):
                 return publication
 
         class FakeResponse:
-            def __init__(self, url):
-                self.content = f"badge:{url}".encode("utf-8")
+            def __init__(self, url, *, status_code=200, content=None):
+                self.status_code = status_code
+                self.content = (
+                    f"badge:{url}".encode("utf-8") if content is None else content
+                )
+
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise RuntimeError(f"HTTP {self.status_code}")
 
         class FakeOpenAlexResponse:
             status_code = 429
@@ -88,6 +97,12 @@ class MultiProfileCliTest(unittest.TestCase):
                     raise AssertionError(f"Unexpected OpenAlex request: {url}")
                 openalex_requests.append((url, kwargs.get("params"), kwargs.get("headers")))
                 return FakeOpenAlexResponse()
+            if badge_requests is not None:
+                badge_requests.append((url, kwargs))
+            if badge_handler is not None:
+                result = badge_handler(url, FakeResponse)
+                if result is not None:
+                    return result
             return FakeResponse(url)
 
         fake_requests = types.SimpleNamespace(get=fake_get)
@@ -523,6 +538,72 @@ class MultiProfileCliTest(unittest.TestCase):
         )
 
         self.assertTrue((self.temp_dir / "dist" / "id2" / "citation.json").exists())
+
+    def test_badge_download_uses_timeout_and_preserves_existing_badge_on_http_error(self):
+        self.temp_dir, _ = self.run_main(
+            "id1,id2",
+            {"id1": self.author("id1", 12), "id2": self.author("id2", 20)},
+        )
+        dist = self.temp_dir / "dist"
+        old_all_svg = (dist / "id1" / "all.svg").read_bytes()
+
+        badge_requests = []
+
+        def fail_total_badge(url, response_cls):
+            if "citations-14-" in url:
+                return response_cls(url, status_code=502, content=b"<html>502</html>")
+            return None
+
+        self.run_main(
+            "id1,id2",
+            {"id1": self.author("id1", 14), "id2": self.author("id2", 22)},
+            workdir=self.temp_dir,
+            badge_handler=fail_total_badge,
+            badge_requests=badge_requests,
+        )
+
+        self.assertTrue(badge_requests)
+        for _, kwargs in badge_requests:
+            self.assertGreater(kwargs.get("timeout", 0), 0)
+        self.assertEqual((dist / "id1" / "all.svg").read_bytes(), old_all_svg)
+        self.assertEqual((dist / "all.svg").read_bytes(), old_all_svg)
+        self.assertIn(b"citations-7-", (dist / "id1" / "id1_paper.svg").read_bytes())
+        self.assertIn(b"citations-7-", (dist / "id1_paper.svg").read_bytes())
+        root_data = json.loads((dist / "citation.json").read_text(encoding="utf-8"))
+        id2_data = json.loads((dist / "id2" / "citation.json").read_text(encoding="utf-8"))
+        self.assertEqual(root_data["google_scholar"]["total_citations"], 14)
+        self.assertEqual(id2_data["google_scholar"]["total_citations"], 22)
+        summary = (self.temp_dir / "summary.md").read_text(encoding="utf-8")
+        self.assertIn("badge", summary.lower())
+
+    def test_failed_review_badge_request_leaves_existing_review_badge_untouched(self):
+        self.temp_dir, _ = self.run_main(
+            "id1",
+            {"id1": self.author("id1", 12)},
+            peer_review=7,
+        )
+        dist = self.temp_dir / "dist"
+        old_review_svg = (dist / "id1" / "review.svg").read_bytes()
+
+        def fail_review_badge(url, _response_cls):
+            if "peer reviews-7-" in url:
+                raise ConnectionError("shields connection reset")
+            return None
+
+        self.run_main(
+            "id1",
+            {"id1": RuntimeError("scholar down")},
+            peer_review=7,
+            workdir=self.temp_dir,
+            badge_handler=fail_review_badge,
+        )
+
+        self.assertEqual((dist / "id1" / "review.svg").read_bytes(), old_review_svg)
+        self.assertEqual((dist / "review.svg").read_bytes(), old_review_svg)
+        self.assertEqual((self.temp_dir / "citation_updated.flag").read_text(), "false")
+        summary = (self.temp_dir / "summary.md").read_text(encoding="utf-8")
+        self.assertIn("| Peer review     | ❌ Failed|", summary)
+        self.assertIn("shields connection reset", summary)
 
 
 if __name__ == "__main__":

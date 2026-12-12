@@ -27,6 +27,7 @@ STAGING_DIR = DIST_DIR / ".staging"
 # Only what the badges and citation.json use. The other sections (coauthors,
 # public_access) cost extra Google Scholar requests per profile.
 PROFILE_SECTIONS = ("basics", "indices", "counts", "publications")
+BADGE_TIMEOUT_SECONDS = 30
 
 
 class ScholarProfileTimeout(TimeoutError):
@@ -89,13 +90,13 @@ def _new_citation_metadata() -> dict:
 
 
 def _write_badge(path: Path, label: str, value: str, color: str) -> None:
+    response = requests.get(
+        f"https://img.shields.io/badge/{label}-{value}-_.svg?color={color}&style=flat-square",
+        timeout=BADGE_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "wb") as f:
-        f.write(
-            requests.get(
-                f"https://img.shields.io/badge/{label}-{value}-_.svg?color={color}&style=flat-square"
-            ).content
-        )
+    path.write_bytes(response.content)
 
 
 def _write_review_badge(output_dir: Path, review_count: str) -> None:
@@ -225,8 +226,13 @@ def generate_scholar_to_dir(
             "cites_per_year", {}
         )
 
-        _write_badge(output_dir / "all.svg", "citations", str(total_cite), "3388ee")
-        print("All.svg generated", flush=True)
+        failed_badges = []
+        try:
+            _write_badge(output_dir / "all.svg", "citations", str(total_cite), "3388ee")
+            print("All.svg generated", flush=True)
+        except Exception as e:
+            failed_badges.append("all.svg")
+            print(f"Failed to generate badge all.svg for {scholar_id}: {e}", flush=True)
 
         publications_data = []
         for pub in author["publications"]:
@@ -242,15 +248,27 @@ def generate_scholar_to_dir(
                     "citations": pub_cite,
                 }
             )
-            _write_badge(output_dir / f"{pub_id}.svg", "citations", str(pub_cite), "3388ee")
+            badge_name = f"{pub_id}.svg"
+            try:
+                _write_badge(output_dir / badge_name, "citations", str(pub_cite), "3388ee")
+            except Exception as e:
+                failed_badges.append(badge_name)
+                print(
+                    f"Failed to generate badge {badge_name} for {scholar_id}: {e}",
+                    flush=True,
+                )
 
         citation_metadata["google_scholar"]["publications"] = publications_data
         _write_json(output_dir / "citation.json", citation_metadata)
         print("All pub svg generated", flush=True)
+        reason = f"Total citations: {total_cite}"
+        if failed_badges:
+            reason += f" ({len(failed_badges)} badge download(s) failed)"
         return {
             "success": True,
             "metadata": citation_metadata,
-            "reason": f"Total citations: {total_cite}",
+            "reason": reason,
+            "failed_badges": failed_badges,
         }
     except MaxTriesExceededException:
         print(f"Max tries exceeded, skip google scholar badges for {scholar_id}", flush=True)
@@ -287,8 +305,16 @@ def generate_scholar_to_dir(
         }
 
 
-def _promote_profile(staged_profile_dir: Path, profile_dir: Path) -> None:
+def _promote_profile(
+    staged_profile_dir: Path,
+    profile_dir: Path,
+    preserve_badges: list[str] | tuple[str, ...] = (),
+) -> None:
     carry_over_cache(profile_dir, staged_profile_dir)
+    for badge_name in preserve_badges:
+        previous_badge = profile_dir / badge_name
+        if previous_badge.is_file():
+            shutil.copy2(previous_badge, staged_profile_dir / badge_name)
     if profile_dir.exists():
         shutil.rmtree(profile_dir)
     shutil.move(str(staged_profile_dir), str(profile_dir))
@@ -515,7 +541,11 @@ def main() -> None:
         profile_results[scholar_id] = result
 
         if result["success"]:
-            _promote_profile(staged_profile_dir, profile_dir)
+            _promote_profile(
+                staged_profile_dir,
+                profile_dir,
+                preserve_badges=result.get("failed_badges", ()),
+            )
             profile_statuses.append(
                 {"scholar_id": scholar_id, "status": "success", "reason": result["reason"]}
             )
