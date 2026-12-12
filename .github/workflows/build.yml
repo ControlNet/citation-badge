@@ -50,10 +50,16 @@ jobs:
       - name: Check if dist branch exists
         id: check_branch
         run: |
-          if git ls-remote --heads origin dist | grep dist; then
-            echo "exists=true" >> $GITHUB_OUTPUT
+          set +e
+          git ls-remote --exit-code --heads origin dist
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif [ "$status" -eq 2 ]; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
           else
-            echo "exists=false" >> $GITHUB_OUTPUT
+            exit "$status"
           fi
 
       - name: Download previous dist files
