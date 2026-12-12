@@ -264,6 +264,25 @@ class CacheTest(OpenAlexTestCase):
         self.assertEqual(record["scholar_title"], "Shared  paper")
         self.assertEqual(summary["reused"], 1)
 
+    def test_coauthored_paper_with_one_year_gap_reuses_other_profile_record(self):
+        first = self.profile("id1", [pub("id1:p1", "Shared Paper", year="2023", authors="Z Cai, H Rezatofighi")])
+        second = self.profile("id2", [pub("id2:q1", "Shared Paper", year="2023", authors="Z Cai, H Rezatofighi")])
+        self.write_record(
+            first,
+            "id1:p1",
+            {"status": "matched", "author_pub_id": "id1:p1", "scholar_title": "Shared Paper",
+             "openalex_id": "https://openalex.org/W1", "publication_year": 2024,
+             "authors": ["Zhixi Cai", "Hamid Rezatofighi"], "fetched_at": NOW.isoformat()},
+        )
+        http = FakeHttp([])
+
+        summary = self.enrich([first, second], http)
+
+        record = self.read_record(second, "id2:q1")
+        self.assertEqual(record["openalex_id"], "https://openalex.org/W1")
+        self.assertEqual(summary["reused"], 1)
+        self.assertEqual(http.calls, [])
+
     def test_not_found_is_not_reused_across_profiles(self):
         first = self.profile("id1", [pub("id1:p1", "Shared Paper", year="2026", authors="A Alpha")])
         second = self.profile("id2", [pub("id2:q1", "Shared Paper", year="2026", authors="B Beta")])

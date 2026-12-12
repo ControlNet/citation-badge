@@ -340,30 +340,22 @@ def _round_robin(queues: list[list[WorkItem]]) -> list[WorkItem]:
     return ordered
 
 
-def _known_key(
-    publication: JsonDict, record: JsonDict | None = None
-) -> tuple[str, int] | None:
-    title_key = normalize_title(publication.get("title", ""))
-    year = (
-        _parse_year(record.get("publication_year"))
-        if record is not None
-        else None
-    )
-    if year is None:
-        year = _parse_year(publication.get("year"))
-    if not title_key or year is None:
-        return None
-    return title_key, year
-
-
 def _can_reuse_match(record: JsonDict, publication: JsonDict) -> bool:
+    pub_year = _parse_year(publication.get("year"))
+    rec_year = _parse_year(record.get("publication_year"))
+    if pub_year is not None and rec_year is not None:
+        if abs(rec_year - pub_year) > MAX_YEAR_DIFFERENCE:
+            return False
     pub_surnames = _scholar_surnames(publication.get("authors", ""))
-    rec_surnames = {
-        _surname(name)
-        for name in record.get("authors") or []
-        if isinstance(name, str)
-    } - {""}
-    return not (pub_surnames and rec_surnames and not pub_surnames & rec_surnames)
+    if "authors" in record and pub_surnames:
+        rec_surnames = {
+            _surname(name)
+            for name in record.get("authors") or []
+            if isinstance(name, str)
+        } - {""}
+        if not pub_surnames & rec_surnames:
+            return False
+    return True
 
 
 def enrich_profiles(
@@ -374,7 +366,7 @@ def enrich_profiles(
     clock: Callable[[], float] = time.monotonic,
 ) -> JsonDict:
     now = now or datetime.now(timezone.utc)
-    known: dict[tuple[str, int], JsonDict] = {}
+    known: dict[str, JsonDict] = {}
     queues_by_priority: dict[int, list[list[WorkItem]]] = {
         PRIORITY_NEW: [],
         PRIORITY_RETRY_NOT_FOUND: [],
@@ -391,9 +383,9 @@ def enrich_profiles(
             priority = _due_priority(record, now)
             if priority is None:
                 if record is not None and record["status"] == "matched":
-                    key = _known_key(publication, record)
-                    if key is not None:
-                        known.setdefault(key, record)
+                    title_key = normalize_title(publication.get("title", ""))
+                    if title_key:
+                        known.setdefault(title_key, record)
                 continue
             profile_queues[priority].append((publication, path, record, priority))
         for priority, items in profile_queues.items():
@@ -412,17 +404,17 @@ def enrich_profiles(
         if clock() - started > RUN_DEADLINE_SECONDS:
             status, reason = "partial", "Run deadline reached"
             break
-        key = _known_key(publication)
+        title_key = normalize_title(publication.get("title", ""))
         try:
             new_record = None
             if (
                 priority != PRIORITY_REFRESH_MATCHED
-                and key is not None
-                and key in known
-                and _can_reuse_match(known[key], publication)
+                and title_key
+                and title_key in known
+                and _can_reuse_match(known[title_key], publication)
             ):
                 new_record = {
-                    **known[key],
+                    **known[title_key],
                     "author_pub_id": publication["author_pub_id"],
                     "scholar_title": publication.get("title", ""),
                 }
@@ -450,10 +442,8 @@ def enrich_profiles(
             continue
 
         _write_record(path, new_record)
-        if new_record["status"] == "matched":
-            matched_key = _known_key(publication, new_record)
-            if matched_key is not None:
-                known.setdefault(matched_key, new_record)
+        if title_key and new_record["status"] == "matched":
+            known.setdefault(title_key, new_record)
         counts["pending"] -= 1
         if new_record["status"] == "matched":
             counts["matched"] += 1
