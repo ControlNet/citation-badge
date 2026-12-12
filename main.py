@@ -414,7 +414,7 @@ def _openalex_summary_row(openalex_status: dict) -> str:
         icon = "⚠️ Budget exhausted"
     else:
         icon = "⚠️ Partial"
-    if status == "failed":
+    if "matched" not in openalex_status:
         details = openalex_status["reason"]
     else:
         details = (

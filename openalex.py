@@ -173,6 +173,8 @@ def _parse_year(value: Any) -> int | None:
 
 def match_work(candidates: list[JsonDict], publication: JsonDict) -> JsonDict | None:
     title = normalize_title(publication.get("title", ""))
+    if not title:
+        return None
     year = _parse_year(publication.get("year"))
     surnames = _scholar_surnames(publication.get("authors", ""))
     accepted = []
@@ -338,6 +340,32 @@ def _round_robin(queues: list[list[WorkItem]]) -> list[WorkItem]:
     return ordered
 
 
+def _known_key(
+    publication: JsonDict, record: JsonDict | None = None
+) -> tuple[str, int] | None:
+    title_key = normalize_title(publication.get("title", ""))
+    year = (
+        _parse_year(record.get("publication_year"))
+        if record is not None
+        else None
+    )
+    if year is None:
+        year = _parse_year(publication.get("year"))
+    if not title_key or year is None:
+        return None
+    return title_key, year
+
+
+def _can_reuse_match(record: JsonDict, publication: JsonDict) -> bool:
+    pub_surnames = _scholar_surnames(publication.get("authors", ""))
+    rec_surnames = {
+        _surname(name)
+        for name in record.get("authors") or []
+        if isinstance(name, str)
+    } - {""}
+    return not (pub_surnames and rec_surnames and not pub_surnames & rec_surnames)
+
+
 def enrich_profiles(
     profile_dirs: list[Path],
     client: OpenAlexClient,
@@ -346,7 +374,7 @@ def enrich_profiles(
     clock: Callable[[], float] = time.monotonic,
 ) -> JsonDict:
     now = now or datetime.now(timezone.utc)
-    known: dict[str, JsonDict] = {}
+    known: dict[tuple[str, int], JsonDict] = {}
     queues_by_priority: dict[int, list[list[WorkItem]]] = {
         PRIORITY_NEW: [],
         PRIORITY_RETRY_NOT_FOUND: [],
@@ -363,7 +391,9 @@ def enrich_profiles(
             priority = _due_priority(record, now)
             if priority is None:
                 if record is not None and record["status"] == "matched":
-                    known.setdefault(normalize_title(publication.get("title", "")), record)
+                    key = _known_key(publication, record)
+                    if key is not None:
+                        known.setdefault(key, record)
                 continue
             profile_queues[priority].append((publication, path, record, priority))
         for priority, items in profile_queues.items():
@@ -375,19 +405,24 @@ def enrich_profiles(
     for priority in sorted(queues_by_priority):
         work_items.extend(_round_robin(queues_by_priority[priority]))
 
-    status, reason = "complete", ""
+    status, reason, last_error = "complete", "", ""
     counts = {"matched": 0, "not_found": 0, "reused": 0, "errors": 0, "pending": len(work_items)}
     started = clock()
     for publication, path, record, priority in work_items:
         if clock() - started > RUN_DEADLINE_SECONDS:
             status, reason = "partial", "Run deadline reached"
             break
-        title_key = normalize_title(publication.get("title", ""))
+        key = _known_key(publication)
         try:
             new_record = None
-            if priority != PRIORITY_REFRESH_MATCHED and title_key in known:
+            if (
+                priority != PRIORITY_REFRESH_MATCHED
+                and key is not None
+                and key in known
+                and _can_reuse_match(known[key], publication)
+            ):
                 new_record = {
-                    **known[title_key],
+                    **known[key],
                     "author_pub_id": publication["author_pub_id"],
                     "scholar_title": publication.get("title", ""),
                 }
@@ -411,14 +446,22 @@ def enrich_profiles(
         except OpenAlexError as e:
             print(f"OpenAlex lookup failed for {publication['author_pub_id']}: {e}", flush=True)
             counts["errors"] += 1
+            last_error = str(e)
             continue
 
         _write_record(path, new_record)
-        known.setdefault(title_key, new_record)
+        if new_record["status"] == "matched":
+            matched_key = _known_key(publication, new_record)
+            if matched_key is not None:
+                known.setdefault(matched_key, new_record)
         counts["pending"] -= 1
         if new_record["status"] == "matched":
             counts["matched"] += 1
         else:
             counts["not_found"] += 1
+
+    if status == "complete" and counts["errors"]:
+        status = "partial" if counts["matched"] or counts["not_found"] else "failed"
+        reason = last_error
 
     return {"status": status, "reason": reason, **counts}

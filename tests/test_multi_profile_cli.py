@@ -29,6 +29,7 @@ class MultiProfileCliTest(unittest.TestCase):
         timeout=180,
         extra_args=(),
         openalex_requests=None,
+        openalex_status_code=429,
         badge_handler=None,
         badge_requests=None,
     ):
@@ -85,7 +86,7 @@ class MultiProfileCliTest(unittest.TestCase):
                     raise RuntimeError(f"HTTP {self.status_code}")
 
         class FakeOpenAlexResponse:
-            status_code = 429
+            status_code = openalex_status_code
             headers = {"x-ratelimit-remaining": "0"}
 
             def json(self):
@@ -604,6 +605,24 @@ class MultiProfileCliTest(unittest.TestCase):
         summary = (self.temp_dir / "summary.md").read_text(encoding="utf-8")
         self.assertIn("| Peer review     | ❌ Failed|", summary)
         self.assertIn("shields connection reset", summary)
+
+    def test_openalex_all_errors_shows_failed_status_and_reason_in_summary(self):
+        openalex_requests = []
+
+        self.temp_dir, _ = self.run_main(
+            "id1",
+            {"id1": self.author("id1", 12)},
+            extra_args=("--openalex",),
+            extra_env={"OPENALEX_API_KEY": "bad-key"},
+            openalex_requests=openalex_requests,
+            openalex_status_code=401,
+        )
+
+        summary = (self.temp_dir / "summary.md").read_text(encoding="utf-8")
+        self.assertIn("| OpenAlex        | ❌ Failed|", summary)
+        self.assertIn("1 errors", summary)
+        self.assertIn("1 pending", summary)
+        self.assertIn("HTTP 401 for /works", summary)
 
 
 if __name__ == "__main__":

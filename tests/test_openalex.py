@@ -264,6 +264,65 @@ class CacheTest(OpenAlexTestCase):
         self.assertEqual(record["scholar_title"], "Shared  paper")
         self.assertEqual(summary["reused"], 1)
 
+    def test_not_found_is_not_reused_across_profiles(self):
+        first = self.profile("id1", [pub("id1:p1", "Shared Paper", year="2026", authors="A Alpha")])
+        second = self.profile("id2", [pub("id2:q1", "Shared Paper", year="2026", authors="B Beta")])
+        beta_work = work("Shared Paper", year=2026, authors=("Bob Beta",), work_id="W_BETA")
+        http = FakeHttp([search_hit(beta_work), search_hit(beta_work)])
+
+        summary = self.enrich([first, second], http)
+
+        self.assertEqual(self.read_record(first, "id1:p1")["status"], "not_found")
+        self.assertEqual(self.read_record(second, "id2:q1")["status"], "matched")
+        self.assertEqual(self.read_record(second, "id2:q1")["openalex_id"], "https://openalex.org/W_BETA")
+        self.assertEqual(summary["reused"], 0)
+        self.assertEqual(len(http.calls), 2)
+
+    def test_empty_normalized_title_is_never_reused(self):
+        first = self.profile("id1", [pub("id1:p1", "---", year="2026")])
+        second = self.profile("id2", [pub("id2:q1", "...", year="2026")])
+        self.write_record(
+            first,
+            "id1:p1",
+            {"status": "matched", "author_pub_id": "id1:p1", "scholar_title": "---",
+             "openalex_id": "https://openalex.org/W1", "publication_year": 2026,
+             "fetched_at": NOW.isoformat()},
+        )
+        http = FakeHttp([search_hit(work("", year=2026, work_id="W_EMPTY"))])
+
+        summary = self.enrich([first, second], http)
+
+        self.assertEqual(summary["reused"], 0)
+        self.assertEqual(self.read_record(second, "id2:q1")["status"], "not_found")
+
+    def test_same_title_with_different_year_or_authors_is_not_reused(self):
+        first = self.profile("id1", [pub("id1:p1", "Editorial", year="2018", authors="A Alpha")])
+        second = self.profile(
+            "id2",
+            [
+                pub("id2:q1", "Editorial", year="2026", authors="A Alpha"),
+                pub("id2:q2", "Editorial", year="2018", authors="B Beta"),
+            ],
+        )
+        self.write_record(
+            first,
+            "id1:p1",
+            {"status": "matched", "author_pub_id": "id1:p1", "scholar_title": "Editorial",
+             "openalex_id": "https://openalex.org/W_OLD", "publication_year": 2018,
+             "authors": ["Alice Alpha"], "fetched_at": NOW.isoformat()},
+        )
+        http = FakeHttp([
+            search_hit(work("Editorial", year=2026, authors=("Alice Alpha",), work_id="W_2026")),
+            search_hit(work("Editorial", year=2018, authors=("Bob Beta",), work_id="W_BETA")),
+        ])
+
+        summary = self.enrich([first, second], http)
+
+        self.assertEqual(summary["reused"], 0)
+        self.assertEqual(len(http.calls), 2)
+        self.assertEqual(self.read_record(second, "id2:q1")["openalex_id"], "https://openalex.org/W_2026")
+        self.assertEqual(self.read_record(second, "id2:q2")["openalex_id"], "https://openalex.org/W_BETA")
+
     def test_carry_over_keeps_only_current_publications(self):
         old_dir = self.profile("id1", [])
         self.write_record(old_dir, "id1:kept", {"status": "matched"})
@@ -413,8 +472,24 @@ class BudgetTest(OpenAlexTestCase):
 
         self.assertFalse(self.record_path(profile_dir, "id1:p1").exists())
         self.assertTrue(self.record_path(profile_dir, "id1:p2").exists())
+        self.assertEqual(summary["status"], "partial")
+        self.assertIn("500", summary["reason"])
         self.assertEqual(summary["errors"], 1)
         self.assertEqual(summary["pending"], 1)
+
+    def test_all_lookup_errors_report_failed_with_reason(self):
+        profile_dir = self.profile(
+            "id1", [pub("id1:p1", "First"), pub("id1:p2", "Second")]
+        )
+        http = FakeHttp([FakeResponse(status_code=401), FakeResponse(status_code=401)])
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            summary = self.enrich([profile_dir], http)
+
+        self.assertEqual(summary["status"], "failed")
+        self.assertIn("401", summary["reason"])
+        self.assertEqual(summary["errors"], 2)
+        self.assertEqual(summary["pending"], 2)
 
 
 if __name__ == "__main__":
