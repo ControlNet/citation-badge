@@ -447,6 +447,13 @@ def _save_update_flag(updated: bool) -> None:
         f.write("true" if updated else "false")
 
 
+def _write_github_output(name: str, value: str) -> None:
+    output_path = _get_env_str("GITHUB_OUTPUT")
+    if output_path:
+        with open(output_path, "a") as output:
+            output.write(f"{name}={value}\n")
+
+
 def _write_summary(
     profile_statuses: list[dict],
     peer_review_status: dict,
@@ -626,6 +633,8 @@ def main() -> None:
     updated = _dist_snapshot() != initial_dist_snapshot
     _save_update_flag(updated)
     print(f"Citation update flag set to {str(updated).lower()}", flush=True)
+    # build.yml repeats a blocked run on a fresh runner.
+    _write_github_output("blocked", str(blocked_at is not None).lower())
 
     if args.gen_summary:
         _write_summary(

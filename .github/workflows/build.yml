@@ -16,6 +16,11 @@ on:
     # start of every hour under high load.
     - cron: "37 * * * *"
   workflow_dispatch:  # Allow manual triggering
+    inputs:
+      attempt:
+        description: Attempt number. Set by the automatic retry after a blocked run.
+        type: number
+        default: 1
 
 # Runs force-push the dist branch, so overlapping runs would overwrite each
 # other's OpenAlex cache. Queue them instead of cancelling a running one.
@@ -25,6 +30,7 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write # Start the retry run after Google Scholar blocks this runner.
   pages: read # Preserve the custom-domain lookup before publishing dist.
 
 jobs:
@@ -73,6 +79,7 @@ jobs:
         run: mkdir -p dist
 
       - name: Generate badges
+        id: generate
         shell: bash
         env:
           SCHOLAR: ${{ secrets.SCHOLAR }}
@@ -187,3 +194,23 @@ jobs:
         run: |
           echo "⚠️ Citation data was updated but deployment was skipped"
           echo "💡 Add DEPLOY_TOKEN and DEPLOY_TARGET secrets to enable automatic deployment triggering"
+
+      # Google Scholar blocks per runner IP, so a blocked run is repeated on a
+      # fresh runner. The new run waits in the build-dist concurrency group
+      # until this one has finished.
+      - name: Retry on a fresh runner
+        if: steps.generate.outputs.blocked == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTEMPT: ${{ inputs.attempt || 1 }}
+          MAX_ATTEMPTS: 3
+        run: |
+          if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+            next_attempt=$((ATTEMPT + 1))
+            gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f attempt="$next_attempt"
+            message="Google Scholar blocked this runner. Started attempt $next_attempt of $MAX_ATTEMPTS on a fresh runner."
+          else
+            message="Google Scholar blocked this runner on attempt $ATTEMPT of $MAX_ATTEMPTS. The next scheduled run tries again."
+          fi
+          echo "$message"
+          echo "$message" >> "$GITHUB_STEP_SUMMARY"

@@ -614,6 +614,41 @@ class MultiProfileCliTest(unittest.TestCase):
         summary = (self.temp_dir / "summary.md").read_text(encoding="utf-8")
         self.assertIn("2 badge download(s) failed", summary)
 
+    def test_blocked_run_is_reported_to_the_workflow(self):
+        def slow_id1():
+            time.sleep(2)
+            return self.author("id1", 12)
+
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="citation-badge-test-"))
+        github_output = self.temp_dir / "github_output"
+
+        self.run_main(
+            "id1",
+            {"id1": slow_id1},
+            workdir=self.temp_dir,
+            timeout=1,
+            extra_env={"GITHUB_OUTPUT": str(github_output)},
+        )
+        self.assertEqual(github_output.read_text(), "blocked=true\n")
+
+        github_output.unlink()
+        self.run_main(
+            "id1",
+            {"id1": RuntimeError("profile page could not be parsed")},
+            workdir=self.temp_dir,
+            extra_env={"GITHUB_OUTPUT": str(github_output)},
+        )
+        self.assertEqual(github_output.read_text(), "blocked=false\n")
+
+        github_output.unlink()
+        self.run_main(
+            "id1",
+            {"id1": self.author("id1", 12)},
+            workdir=self.temp_dir,
+            extra_env={"GITHUB_OUTPUT": str(github_output)},
+        )
+        self.assertEqual(github_output.read_text(), "blocked=false\n")
+
     def test_failed_review_badge_request_leaves_existing_review_badge_untouched(self):
         self.temp_dir, _ = self.run_main(
             "id1",
