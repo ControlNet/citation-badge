@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -336,57 +337,62 @@ class ServiceRuntime:
         state_layout: Any,
         worker_python_executable: str = "python",
         worker_script_path: str | None = None,
+        status_lock: threading.Lock | None = None,
     ) -> None:
         self.settings = settings
         self.state_layout = state_layout
         self.worker_python_executable = worker_python_executable
         self.worker_script_path = worker_script_path or _default_worker_script_path()
+        self.status_lock = status_lock or threading.Lock()
         self._shutdown_requested = threading.Event()
         self._active_worker_lock = threading.Lock()
         self._active_worker_process: subprocess.Popen[str] | None = None
         self._active_worker_stop_event: threading.Event | None = None
 
     def synchronize_status(self) -> dict[str, Any]:
-        payload = self._load_status()
-        payload["storage"]["current_release"] = current_release_path(
-            self.settings.state_dir
-        )
-        payload["storage"]["has_data"] = (
-            payload["storage"]["current_release"] is not None
-        )
+        with self.status_lock:
+            payload = self._load_status()
+            payload["storage"]["current_release"] = current_release_path(
+                self.settings.state_dir
+            )
+            payload["storage"]["has_data"] = (
+                payload["storage"]["current_release"] is not None
+            )
 
-        google_scholar = payload["sources"]["google_scholar"]
-        google_scholar["enabled"] = True
-        if google_scholar.get("status") == "disabled":
-            google_scholar["status"] = "never_succeeded"
+            google_scholar = payload["sources"]["google_scholar"]
+            google_scholar["enabled"] = True
+            if google_scholar.get("status") == "disabled":
+                google_scholar["status"] = "never_succeeded"
 
-        if self.settings.peer_review_enabled:
-            web_of_science = payload["sources"]["web_of_science"]
-            web_of_science["enabled"] = True
-            if web_of_science.get("status") == "disabled":
-                web_of_science["status"] = (
-                    "stale" if _last_success_at(web_of_science) else "never_succeeded"
+            if self.settings.peer_review_enabled:
+                web_of_science = payload["sources"]["web_of_science"]
+                web_of_science["enabled"] = True
+                if web_of_science.get("status") == "disabled":
+                    web_of_science["status"] = (
+                        "stale"
+                        if _last_success_at(web_of_science)
+                        else "never_succeeded"
+                    )
+            else:
+                payload["sources"]["web_of_science"] = _disabled_source_state(
+                    payload["sources"]["web_of_science"]
                 )
-        else:
-            payload["sources"]["web_of_science"] = _disabled_source_state(
-                payload["sources"]["web_of_science"]
-            )
 
-        if payload["service"].get("status") in {"running", "stopping"}:
-            payload["service"]["status"] = (
-                "ready" if payload["storage"]["has_data"] else "idle"
-            )
-        elif (
-            payload["storage"]["has_data"]
-            and payload["service"].get("status") == "idle"
-        ):
-            payload["service"]["status"] = "ready"
-        elif not payload["storage"]["has_data"] and payload["service"].get(
-            "status"
-        ) in {"ready", "stale"}:
-            payload["service"]["status"] = "idle"
+            if payload["service"].get("status") in {"running", "stopping"}:
+                payload["service"]["status"] = (
+                    "ready" if payload["storage"]["has_data"] else "idle"
+                )
+            elif (
+                payload["storage"]["has_data"]
+                and payload["service"].get("status") == "idle"
+            ):
+                payload["service"]["status"] = "ready"
+            elif not payload["storage"]["has_data"] and payload["service"].get(
+                "status"
+            ) in {"ready", "stale"}:
+                payload["service"]["status"] = "idle"
 
-        payload = self._save_status(payload)
+            payload = self._save_status(payload)
         _LOGGER.info(
             "service status synchronized: service_status=%s has_data=%s current_release=%s",
             payload["service"].get("status"),
@@ -403,9 +409,8 @@ class ServiceRuntime:
             )
             return
 
-        previous_status = self._load_status()
         attempted_at = _timestamp_now()
-        self._write_running_status(previous_status, attempted_at)
+        previous_status = self._begin_running_status(attempted_at)
         _LOGGER.info(
             "refresh started: trigger=%s attempted_at=%s state_dir=%s",
             trigger_reason,
@@ -557,9 +562,10 @@ class ServiceRuntime:
 
     def shutdown_worker(self) -> None:
         self._shutdown_requested.set()
-        payload = self._load_status()
-        payload["service"]["status"] = "stopping"
-        self._save_status(payload)
+        with self.status_lock:
+            payload = self._load_status()
+            payload["service"]["status"] = "stopping"
+            self._save_status(payload)
 
         with self._active_worker_lock:
             stop_event = self._active_worker_stop_event
@@ -704,35 +710,39 @@ class ServiceRuntime:
         finished_at: str,
         evaluation: _RefreshEvaluation,
     ) -> dict[str, Any]:
-        payload = self._load_status()
-        payload["service"]["status"] = service_status
-        previous_gs = previous_status.get("sources", {}).get("google_scholar")
-        if evaluation.google_scholar_fresh:
-            payload["sources"]["google_scholar"] = _successful_source_state(
-                attempted_at, finished_at
-            )
-        else:
-            payload["sources"]["google_scholar"] = google_scholar_failure_result(
-                evaluation.google_scholar_error or "Google Scholar refresh incomplete",
-                attempted_at=attempted_at,
-                previous=previous_gs,
-            )
+        with self.status_lock:
+            payload = self._load_status()
+            payload["service"]["status"] = service_status
+            previous_gs = previous_status.get("sources", {}).get("google_scholar")
+            if evaluation.google_scholar_fresh:
+                payload["sources"]["google_scholar"] = _successful_source_state(
+                    attempted_at, finished_at
+                )
+            else:
+                payload["sources"]["google_scholar"] = google_scholar_failure_result(
+                    evaluation.google_scholar_error
+                    or "Google Scholar refresh incomplete",
+                    attempted_at=attempted_at,
+                    previous=previous_gs,
+                )
 
-        previous_wos = previous_status.get("sources", {}).get("web_of_science")
-        if not self.settings.peer_review_enabled:
-            payload["sources"]["web_of_science"] = _disabled_source_state(previous_wos)
-        elif evaluation.peer_review_fresh:
-            payload["sources"]["web_of_science"] = _successful_source_state(
-                attempted_at, finished_at
-            )
-        else:
-            payload["sources"]["web_of_science"] = web_of_science_failure_result(
-                evaluation.peer_review_error or "Peer review refresh failed",
-                attempted_at=attempted_at,
-                previous=previous_wos,
-                enable_wos=True,
-            )
-        return self._save_status(payload)
+            previous_wos = previous_status.get("sources", {}).get("web_of_science")
+            if not self.settings.peer_review_enabled:
+                payload["sources"]["web_of_science"] = _disabled_source_state(
+                    previous_wos
+                )
+            elif evaluation.peer_review_fresh:
+                payload["sources"]["web_of_science"] = _successful_source_state(
+                    attempted_at, finished_at
+                )
+            else:
+                payload["sources"]["web_of_science"] = web_of_science_failure_result(
+                    evaluation.peer_review_error or "Peer review refresh failed",
+                    attempted_at=attempted_at,
+                    previous=previous_wos,
+                    enable_wos=True,
+                )
+            return self._save_status(payload)
 
     def _failure_service_status(self) -> str:
         return "stale" if current_release_path(self.settings.state_dir) else "failed"
@@ -756,12 +766,20 @@ class ServiceRuntime:
             settings=self.settings,
         )
 
-    def _write_running_status(
+    def _begin_running_status(self, attempted_at: str) -> dict[str, Any]:
+        with self.status_lock:
+            previous_status = self._load_status()
+            payload = deepcopy(previous_status)
+            self._apply_running_status(payload, previous_status, attempted_at)
+            self._save_status(payload)
+            return previous_status
+
+    def _apply_running_status(
         self,
+        payload: dict[str, Any],
         previous_status: Mapping[str, Any],
         attempted_at: str,
-    ) -> dict[str, Any]:
-        payload = self._load_status()
+    ) -> None:
         payload["service"]["status"] = "running"
         payload["sources"]["google_scholar"] = _running_source_state(
             previous_status.get("sources", {}).get("google_scholar"),
@@ -776,7 +794,16 @@ class ServiceRuntime:
             payload["sources"]["web_of_science"] = _disabled_source_state(
                 previous_status.get("sources", {}).get("web_of_science")
             )
-        return self._save_status(payload)
+
+    def _write_running_status(
+        self,
+        previous_status: Mapping[str, Any],
+        attempted_at: str,
+    ) -> dict[str, Any]:
+        with self.status_lock:
+            payload = self._load_status()
+            self._apply_running_status(payload, previous_status, attempted_at)
+            return self._save_status(payload)
 
     def _write_terminal_status(
         self,
@@ -788,23 +815,28 @@ class ServiceRuntime:
         citation_payload: Mapping[str, Any] | None,
         fallback_error: str,
     ) -> dict[str, Any]:
-        payload = self._load_status()
-        payload["service"]["status"] = service_status
-        payload["sources"]["google_scholar"] = self._google_scholar_status(
-            previous_status=previous_status.get("sources", {}).get("google_scholar"),
-            attempted_at=attempted_at,
-            finished_at=finished_at,
-            citation_payload=citation_payload,
-            fallback_error=fallback_error,
-        )
-        payload["sources"]["web_of_science"] = self._web_of_science_status(
-            previous_status=previous_status.get("sources", {}).get("web_of_science"),
-            attempted_at=attempted_at,
-            finished_at=finished_at,
-            citation_payload=citation_payload,
-            fallback_error=fallback_error,
-        )
-        return self._save_status(payload)
+        with self.status_lock:
+            payload = self._load_status()
+            payload["service"]["status"] = service_status
+            payload["sources"]["google_scholar"] = self._google_scholar_status(
+                previous_status=previous_status.get("sources", {}).get(
+                    "google_scholar"
+                ),
+                attempted_at=attempted_at,
+                finished_at=finished_at,
+                citation_payload=citation_payload,
+                fallback_error=fallback_error,
+            )
+            payload["sources"]["web_of_science"] = self._web_of_science_status(
+                previous_status=previous_status.get("sources", {}).get(
+                    "web_of_science"
+                ),
+                attempted_at=attempted_at,
+                finished_at=finished_at,
+                citation_payload=citation_payload,
+                fallback_error=fallback_error,
+            )
+            return self._save_status(payload)
 
     def _google_scholar_status(
         self,
@@ -895,6 +927,7 @@ class CitationServiceHTTPServer(ThreadingHTTPServer):
             status_path=self.state_layout.status_file,
             refresh=self.runtime.refresh,
             shutdown_callback=self.runtime.shutdown_worker,
+            status_lock=self.runtime.status_lock,
         )
         super().__init__(
             (settings.app_host, settings.app_port),

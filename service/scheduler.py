@@ -88,6 +88,7 @@ class ServiceScheduler:
         refresh: RefreshCallback | None = None,
         shutdown_callback: ShutdownCallback | None = None,
         guard: OverlapGuard | None = None,
+        status_lock: threading.Lock | None = None,
     ) -> None:
         self.settings = settings
         self.status_path = status_path
@@ -95,6 +96,7 @@ class ServiceScheduler:
         self._refresh = refresh or _noop_refresh
         self._shutdown_callback = shutdown_callback
         self._guard = guard or overlap_guard()
+        self._status_lock = status_lock or threading.Lock()
         self._lifecycle_lock = threading.Lock()
         self._started = False
         self._stopped = False
@@ -163,29 +165,34 @@ class ServiceScheduler:
             self._sync_next_run_time()
             return False
 
-        self._write_schedule_status(
-            running=True,
-            last_started_at=_timestamp_now(),
-        )
-
         try:
+            self._write_schedule_status(
+                running=True,
+                last_started_at=_timestamp_now(),
+            )
             self._refresh(trigger_reason)
         finally:
-            self._guard.release()
-            self._write_schedule_status(
-                running=False,
-                last_finished_at=_timestamp_now(),
-            )
-            self._sync_next_run_time()
+            try:
+                self._write_schedule_status(
+                    running=False,
+                    last_finished_at=_timestamp_now(),
+                    next_run_at=self._next_run_time(),
+                )
+            finally:
+                self._guard.release()
 
         return True
 
-    def _sync_next_run_time(self) -> None:
+    def _next_run_time(self) -> str | None:
+        if self.shutdown_event.is_set():
+            return None
         job = self._scheduler.get_job(JOB_ID)
-        next_run_time = _serialize_datetime(
+        return _serialize_datetime(
             getattr(job, "next_run_time", None) if job is not None else None
         )
-        self._write_schedule_status(next_run_at=next_run_time)
+
+    def _sync_next_run_time(self) -> None:
+        self._write_schedule_status(next_run_at=self._next_run_time())
 
     def _write_schedule_status(
         self,
@@ -195,23 +202,24 @@ class ServiceScheduler:
         last_started_at: str | None | object = _UNSET,
         last_finished_at: str | None | object = _UNSET,
     ) -> dict[str, Any]:
-        payload = safe_load_status(self.status_path, settings=self.settings)
-        schedule = payload["schedule"]
-        schedule["cron"] = self.settings.cron_schedule
-        schedule["timezone"] = self.settings.timezone
-        schedule["refresh_on_startup"] = self.settings.refresh_on_startup
-        schedule["overlap_policy"] = "skip"
+        with self._status_lock:
+            payload = safe_load_status(self.status_path, settings=self.settings)
+            schedule = payload["schedule"]
+            schedule["cron"] = self.settings.cron_schedule
+            schedule["timezone"] = self.settings.timezone
+            schedule["refresh_on_startup"] = self.settings.refresh_on_startup
+            schedule["overlap_policy"] = "skip"
 
-        if running is not _UNSET:
-            schedule["running"] = running
-        if next_run_at is not _UNSET:
-            schedule["next_run_at"] = next_run_at
-        if last_started_at is not _UNSET:
-            schedule["last_started_at"] = last_started_at
-        if last_finished_at is not _UNSET:
-            schedule["last_finished_at"] = last_finished_at
+            if running is not _UNSET:
+                schedule["running"] = running
+            if next_run_at is not _UNSET:
+                schedule["next_run_at"] = next_run_at
+            if last_started_at is not _UNSET:
+                schedule["last_started_at"] = last_started_at
+            if last_finished_at is not _UNSET:
+                schedule["last_finished_at"] = last_finished_at
 
-        return save_status(self.status_path, payload, settings=self.settings)
+            return save_status(self.status_path, payload, settings=self.settings)
 
 
 def create_service_scheduler(
@@ -221,6 +229,7 @@ def create_service_scheduler(
     refresh: RefreshCallback | None = None,
     shutdown_callback: ShutdownCallback | None = None,
     guard: OverlapGuard | None = None,
+    status_lock: threading.Lock | None = None,
 ) -> ServiceScheduler:
     """Create the service scheduler runtime wrapper."""
 
@@ -230,6 +239,7 @@ def create_service_scheduler(
         refresh=refresh,
         shutdown_callback=shutdown_callback,
         guard=guard,
+        status_lock=status_lock,
     )
 
 
