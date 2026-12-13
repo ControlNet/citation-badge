@@ -40,7 +40,8 @@ from service.worker import (
 
 JSON_COMPATIBILITY_PATH = "/citation.json"
 SVG_CONTENT_TYPE = "image/svg+xml"
-_PUBLICATION_SVG_PATH = re.compile(r"^/[A-Za-z0-9][A-Za-z0-9_.-]*\.svg$")
+_SCHOLAR_ID_SEGMENT = re.compile(r"^[A-Za-z0-9_-]+$")
+_SVG_FILENAME = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.svg$")
 _WORKER_SCRIPT_PATH = "/app/main.py"
 _LOGGER = logging.getLogger("citation_badge.service")
 
@@ -632,6 +633,34 @@ class CitationServiceHTTPServer(ThreadingHTTPServer):
         _LOGGER.info("service server closed")
 
 
+def _parse_public_artifact_route(path: str) -> tuple[str, tuple[str, ...]] | None:
+    """Match the public GitHub Pages layout limited to SVGs and citation.json."""
+
+    if not path.startswith("/"):
+        return None
+
+    parts = path[1:].split("/")
+    if len(parts) == 1:
+        filename = parts[0]
+        if filename == "citation.json":
+            return ("json", (filename,))
+        if _SVG_FILENAME.fullmatch(filename):
+            return ("svg", (filename,))
+        return None
+
+    if len(parts) == 2:
+        scholar_id, filename = parts
+        if not _SCHOLAR_ID_SEGMENT.fullmatch(scholar_id):
+            return None
+        if filename == "citation.json":
+            return ("json", (scholar_id, filename))
+        if _SVG_FILENAME.fullmatch(filename):
+            return ("svg", (scholar_id, filename))
+        return None
+
+    return None
+
+
 class CitationServiceRequestHandler(BaseHTTPRequestHandler):
     """Serve the minimal self-hosted HTTP contract for task 3."""
 
@@ -646,11 +675,13 @@ class CitationServiceRequestHandler(BaseHTTPRequestHandler):
         if path == "/status":
             self._handle_status(include_body=include_body)
             return
-        if path == JSON_COMPATIBILITY_PATH:
-            self._handle_citation_json(include_body=include_body)
-            return
-        if self._is_supported_svg_path(path):
-            self._handle_svg(path, include_body=include_body)
+        route = _parse_public_artifact_route(path)
+        if route is not None:
+            kind, relative_parts = route
+            if kind == "json":
+                self._handle_citation_json(relative_parts, include_body=include_body)
+                return
+            self._handle_svg(relative_parts, include_body=include_body)
             return
         self._respond_text(
             HTTPStatus.NOT_FOUND, "Not Found\n", include_body=include_body
@@ -667,13 +698,25 @@ class CitationServiceRequestHandler(BaseHTTPRequestHandler):
         )
         self._respond_json(HTTPStatus.OK, payload, include_body=include_body)
 
-    def _handle_citation_json(self, *, include_body: bool) -> None:
-        artifact_path = self._current_release_artifact_path("citation.json")
-        if artifact_path is None:
+    def _handle_citation_json(
+        self,
+        relative_parts: tuple[str, ...],
+        *,
+        include_body: bool,
+    ) -> None:
+        has_release, artifact_path = self._current_release_artifact_path(relative_parts)
+        if not has_release or (
+            relative_parts == ("citation.json",) and artifact_path is None
+        ):
             self._respond_json(
                 HTTPStatus.SERVICE_UNAVAILABLE,
                 {"error": "no_data", "message": "No successful refresh yet"},
                 include_body=include_body,
+            )
+            return
+        if artifact_path is None:
+            self._respond_text(
+                HTTPStatus.NOT_FOUND, "Not Found\n", include_body=include_body
             )
             return
 
@@ -684,8 +727,13 @@ class CitationServiceRequestHandler(BaseHTTPRequestHandler):
             include_body=include_body,
         )
 
-    def _handle_svg(self, path: str, *, include_body: bool) -> None:
-        artifact_path = self._current_release_artifact_path(path.lstrip("/"))
+    def _handle_svg(
+        self,
+        relative_parts: tuple[str, ...],
+        *,
+        include_body: bool,
+    ) -> None:
+        _, artifact_path = self._current_release_artifact_path(relative_parts)
         if artifact_path is None:
             self._respond_text(
                 HTTPStatus.NOT_FOUND, "Not Found\n", include_body=include_body
@@ -699,20 +747,27 @@ class CitationServiceRequestHandler(BaseHTTPRequestHandler):
             include_body=include_body,
         )
 
-    def _current_release_artifact_path(self, filename: str) -> str | None:
+    def _current_release_artifact_path(
+        self,
+        relative_parts: tuple[str, ...],
+    ) -> tuple[bool, str | None]:
         release_dir = current_release_path(self._service_server().settings.state_dir)
         if release_dir is None:
-            return None
+            return False, None
 
-        artifact_path = os.path.join(release_dir, "dist", filename)
+        dist_root = os.path.realpath(os.path.join(release_dir, "dist"))
+        artifact_path = os.path.realpath(os.path.join(dist_root, *relative_parts))
+        try:
+            if (
+                os.path.commonpath([dist_root, artifact_path]) != dist_root
+                or artifact_path == dist_root
+            ):
+                return True, None
+        except ValueError:
+            return True, None
         if not os.path.isfile(artifact_path):
-            return None
-        return artifact_path
-
-    def _is_supported_svg_path(self, path: str) -> bool:
-        if path in {"/all.svg", "/review.svg"}:
-            return True
-        return _PUBLICATION_SVG_PATH.fullmatch(path) is not None
+            return True, None
+        return True, artifact_path
 
     def _respond_json(
         self,
