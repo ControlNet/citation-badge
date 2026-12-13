@@ -45,6 +45,8 @@ JSON_COMPATIBILITY_PATH = "/citation.json"
 SVG_CONTENT_TYPE = "image/svg+xml"
 _SCHOLAR_ID_SEGMENT = re.compile(r"^[A-Za-z0-9_-]+$")
 _SVG_FILENAME = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.svg$")
+_STAGED_REFRESH_PREFIX = ".staged-refresh-"
+_SHUTDOWN_WAIT_SECONDS = 12
 _WORKER_SCRIPT_PATH = "/app/main.py"
 _LOGGER = logging.getLogger("citation_badge.service")
 
@@ -345,13 +347,40 @@ class ServiceRuntime:
         self.worker_script_path = worker_script_path or _default_worker_script_path()
         self.status_lock = status_lock or threading.Lock()
         self._shutdown_requested = threading.Event()
+        self._refresh_idle = threading.Event()
+        self._refresh_idle.set()
         self._active_worker_lock = threading.Lock()
         self._active_worker_process: subprocess.Popen[str] | None = None
         self._active_worker_stop_event: threading.Event | None = None
+        self._active_staged_run_dir: str | None = None
+
+    def cleanup_orphaned_staging_dirs(self) -> None:
+        state_dir = self.state_layout.state_dir
+        if not os.path.isdir(state_dir):
+            return
+        with self._active_worker_lock:
+            active_dir = (
+                os.path.realpath(self._active_staged_run_dir)
+                if self._active_staged_run_dir is not None
+                else None
+            )
+        try:
+            entries = list(os.scandir(state_dir))
+        except OSError:
+            return
+        for entry in entries:
+            if not entry.name.startswith(_STAGED_REFRESH_PREFIX):
+                continue
+            if active_dir is not None and os.path.realpath(entry.path) == active_dir:
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path, ignore_errors=True)
 
     def synchronize_status(self) -> dict[str, Any]:
+        self.cleanup_orphaned_staging_dirs()
         with self.status_lock:
             payload = self._load_status()
+            payload["schedule"]["running"] = False
             payload["storage"]["current_release"] = current_release_path(
                 self.settings.state_dir
             )
@@ -361,13 +390,17 @@ class ServiceRuntime:
 
             google_scholar = payload["sources"]["google_scholar"]
             google_scholar["enabled"] = True
-            if google_scholar.get("status") == "disabled":
-                google_scholar["status"] = "never_succeeded"
+            if google_scholar.get("status") in {"disabled", "running"}:
+                google_scholar["status"] = (
+                    "stale"
+                    if _last_success_at(google_scholar)
+                    else "never_succeeded"
+                )
 
             if self.settings.peer_review_enabled:
                 web_of_science = payload["sources"]["web_of_science"]
                 web_of_science["enabled"] = True
-                if web_of_science.get("status") == "disabled":
+                if web_of_science.get("status") in {"disabled", "running"}:
                     web_of_science["status"] = (
                         "stale"
                         if _last_success_at(web_of_science)
@@ -402,13 +435,21 @@ class ServiceRuntime:
         return payload
 
     def refresh(self, trigger_reason: str) -> None:
-        if self._shutdown_requested.is_set():
-            _LOGGER.info(
-                "refresh skipped: trigger=%s reason=shutdown_requested",
-                trigger_reason,
-            )
-            return
+        with self._active_worker_lock:
+            if self._shutdown_requested.is_set():
+                _LOGGER.info(
+                    "refresh skipped: trigger=%s reason=shutdown_requested",
+                    trigger_reason,
+                )
+                return
+            self._refresh_idle.clear()
 
+        try:
+            self._execute_refresh(trigger_reason)
+        finally:
+            self._refresh_idle.set()
+
+    def _execute_refresh(self, trigger_reason: str) -> None:
         attempted_at = _timestamp_now()
         previous_status = self._begin_running_status(attempted_at)
         _LOGGER.info(
@@ -438,14 +479,19 @@ class ServiceRuntime:
 
         staged_run_dir = tempfile.mkdtemp(
             dir=self.state_layout.state_dir,
-            prefix=".staged-refresh-",
+            prefix=_STAGED_REFRESH_PREFIX,
         )
+        with self._active_worker_lock:
+            self._active_staged_run_dir = staged_run_dir
         completed: subprocess.CompletedProcess[str] | None = None
 
         try:
             staged_dist_dir = os.path.join(staged_run_dir, "dist")
             self._seed_staged_dist(staged_dist_dir)
             pre_snapshot = _snapshot_dist(staged_dist_dir, scholar_ids)
+
+            if self._shutdown_requested.is_set():
+                raise WorkerShutdownError()
 
             worker_stop_event = threading.Event()
             argv = build_worker_argv(
@@ -554,6 +600,8 @@ class ServiceRuntime:
         finally:
             self._clear_active_worker()
             shutil.rmtree(staged_run_dir, ignore_errors=True)
+            with self._active_worker_lock:
+                self._active_staged_run_dir = None
             _LOGGER.info(
                 "refresh finished: trigger=%s cleaned_staged_run_dir=%s",
                 trigger_reason,
@@ -561,15 +609,15 @@ class ServiceRuntime:
             )
 
     def shutdown_worker(self) -> None:
-        self._shutdown_requested.set()
+        with self._active_worker_lock:
+            self._shutdown_requested.set()
+            stop_event = self._active_worker_stop_event
+            process = self._active_worker_process
+
         with self.status_lock:
             payload = self._load_status()
             payload["service"]["status"] = "stopping"
             self._save_status(payload)
-
-        with self._active_worker_lock:
-            stop_event = self._active_worker_stop_event
-            process = self._active_worker_process
 
         _LOGGER.info(
             "worker shutdown requested: active_worker=%s",
@@ -580,6 +628,8 @@ class ServiceRuntime:
             stop_event.set()
         if process is not None and process.poll() is None:
             terminate_worker_process(process)
+
+        self._refresh_idle.wait(timeout=_SHUTDOWN_WAIT_SECONDS)
 
     def _seed_staged_dist(self, staged_dist_dir: str) -> None:
         previous_release_dir = current_release_path(self.settings.state_dir)

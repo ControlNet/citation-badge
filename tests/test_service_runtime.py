@@ -4,6 +4,7 @@ import shutil
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ from unittest.mock import patch
 
 from service.config import Settings
 from service.promote import current_release_path
-from service.server import ServiceRuntime
+from service.server import CitationServiceHTTPServer, ServiceRuntime
 from service.storage import ensure_state_layout, safe_load_status
 
 
@@ -411,6 +412,151 @@ class ServiceRuntimePreservationTest(unittest.TestCase):
         self.assertIn(
             "worker crashed",
             status2["sources"]["google_scholar"]["last_error"],
+        )
+
+    def test_shutdown_waits_for_refresh_cleanup_and_removes_staged_dir(self):
+        started_marker = self.temp_dir / "worker.started"
+        slow_exit_worker = self.temp_dir / "slow_exit_worker.py"
+        slow_exit_worker.write_text(
+            textwrap.dedent(
+                f"""
+                import signal
+                import sys
+                import time
+
+                def handle_term(_signum, _frame):
+                    time.sleep(0.25)
+                    sys.exit(0)
+
+                signal.signal(signal.SIGTERM, handle_term)
+                with open({str(started_marker)!r}, "w", encoding="utf-8") as handle:
+                    handle.write("started")
+                time.sleep(10)
+                """
+            ),
+            encoding="utf-8",
+        )
+
+        env = {
+            "APP_HOST": "127.0.0.1",
+            "APP_PORT": "0",
+            "STATE_DIR": str(self.state_dir),
+            "SCHOLAR": "id1",
+            "REFRESH_ON_STARTUP": "true",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            settings = Settings()
+
+        server = CitationServiceHTTPServer(
+            settings,
+            worker_python_executable=sys.executable,
+            worker_script_path=str(slow_exit_worker),
+        )
+        self.addCleanup(server.server_close)
+        server.start_background_services()
+
+        deadline = time.monotonic() + 5.0
+        while not started_marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(started_marker.exists(), "worker should have started")
+
+        server.stop_background_services()
+        leftovers = [
+            entry.name
+            for entry in self.state_dir.iterdir()
+            if entry.name.startswith(".staged-refresh-")
+        ]
+        self.assertEqual(leftovers, [])
+
+    def test_startup_cleans_up_orphaned_staged_refresh_dirs(self):
+        orphan1 = self.state_dir / ".staged-refresh-orphan1"
+        orphan2 = self.state_dir / ".staged-refresh-orphan2"
+        (orphan1 / "dist").mkdir(parents=True)
+        (orphan1 / "dist" / "partial.txt").write_text("leftover", encoding="utf-8")
+        orphan2.mkdir(parents=True)
+        preserved = self.state_dir / "releases" / "keep-me"
+        preserved.mkdir(parents=True)
+
+        env = {
+            "APP_HOST": "127.0.0.1",
+            "APP_PORT": "0",
+            "STATE_DIR": str(self.state_dir),
+            "SCHOLAR": "id1",
+            "REFRESH_ON_STARTUP": "false",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            settings = Settings()
+
+        server = CitationServiceHTTPServer(settings)
+        self.addCleanup(server.server_close)
+        server.start_background_services()
+
+        self.assertFalse(orphan1.exists())
+        self.assertFalse(orphan2.exists())
+        self.assertTrue(preserved.is_dir())
+
+    def test_startup_resets_running_source_statuses_after_crash_when_refresh_disabled(self):
+        # Case 1: crashed during first refresh (no prior successful release).
+        env = {
+            "APP_HOST": "127.0.0.1",
+            "APP_PORT": "0",
+            "STATE_DIR": str(self.state_dir),
+            "SCHOLAR": "id1",
+            "PEER_REVIEW": "12",
+            "REFRESH_ON_STARTUP": "false",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            settings = Settings()
+            layout = ensure_state_layout(settings.state_dir, settings=settings)
+            runtime = ServiceRuntime(settings=settings, state_layout=layout)
+            initial = safe_load_status(layout.status_file, settings=settings)
+            runtime._write_running_status(initial, "2026-12-13T08:00:00+00:00")
+
+            server = CitationServiceHTTPServer(settings)
+            self.addCleanup(server.server_close)
+            server.start_background_services()
+            recovered = safe_load_status(layout.status_file, settings=settings)
+
+        self.assertEqual(recovered["service"]["status"], "idle")
+        self.assertFalse(recovered["schedule"]["running"])
+        self.assertEqual(
+            recovered["sources"]["google_scholar"]["status"], "never_succeeded"
+        )
+        self.assertEqual(
+            recovered["sources"]["web_of_science"]["status"], "never_succeeded"
+        )
+
+        # Case 2: crashed during a subsequent refresh (prior release exists).
+        status1 = self._run_refresh(
+            scholar="id1",
+            peer_review="12",
+            scenario={"authors": {"id1": {"citations": 12}}},
+        )
+        gs_last_success = status1["sources"]["google_scholar"]["last_success_at"]
+        wos_last_success = status1["sources"]["web_of_science"]["last_success_at"]
+
+        with patch.dict(os.environ, env, clear=True):
+            settings2 = Settings()
+            layout2 = ensure_state_layout(settings2.state_dir, settings=settings2)
+            runtime2 = ServiceRuntime(settings=settings2, state_layout=layout2)
+            runtime2._write_running_status(status1, "2026-12-13T09:00:00+00:00")
+
+            server2 = CitationServiceHTTPServer(settings2)
+            self.addCleanup(server2.server_close)
+            server2.start_background_services()
+            recovered2 = safe_load_status(layout2.status_file, settings=settings2)
+
+        self.assertEqual(recovered2["service"]["status"], "ready")
+        self.assertFalse(recovered2["schedule"]["running"])
+        self.assertEqual(recovered2["sources"]["google_scholar"]["status"], "stale")
+        self.assertEqual(
+            recovered2["sources"]["google_scholar"]["last_success_at"],
+            gs_last_success,
+        )
+        self.assertEqual(recovered2["sources"]["web_of_science"]["status"], "stale")
+        self.assertEqual(
+            recovered2["sources"]["web_of_science"]["last_success_at"],
+            wos_last_success,
         )
 
 
