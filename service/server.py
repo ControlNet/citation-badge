@@ -821,40 +821,22 @@ class ServiceRuntime:
         with self.status_lock:
             previous_status = self._load_status()
             payload = deepcopy(previous_status)
-            self._apply_running_status(payload, previous_status, attempted_at)
-            self._save_status(payload)
-            return previous_status
-
-    def _apply_running_status(
-        self,
-        payload: dict[str, Any],
-        previous_status: Mapping[str, Any],
-        attempted_at: str,
-    ) -> None:
-        payload["service"]["status"] = "running"
-        payload["sources"]["google_scholar"] = _running_source_state(
-            previous_status.get("sources", {}).get("google_scholar"),
-            attempted_at,
-        )
-        if self.settings.peer_review_enabled:
-            payload["sources"]["web_of_science"] = _running_source_state(
-                previous_status.get("sources", {}).get("web_of_science"),
+            payload["service"]["status"] = "running"
+            payload["sources"]["google_scholar"] = _running_source_state(
+                previous_status.get("sources", {}).get("google_scholar"),
                 attempted_at,
             )
-        else:
-            payload["sources"]["web_of_science"] = _disabled_source_state(
-                previous_status.get("sources", {}).get("web_of_science")
-            )
-
-    def _write_running_status(
-        self,
-        previous_status: Mapping[str, Any],
-        attempted_at: str,
-    ) -> dict[str, Any]:
-        with self.status_lock:
-            payload = self._load_status()
-            self._apply_running_status(payload, previous_status, attempted_at)
-            return self._save_status(payload)
+            if self.settings.peer_review_enabled:
+                payload["sources"]["web_of_science"] = _running_source_state(
+                    previous_status.get("sources", {}).get("web_of_science"),
+                    attempted_at,
+                )
+            else:
+                payload["sources"]["web_of_science"] = _disabled_source_state(
+                    previous_status.get("sources", {}).get("web_of_science")
+                )
+            self._save_status(payload)
+            return previous_status
 
     def _write_terminal_status(
         self,

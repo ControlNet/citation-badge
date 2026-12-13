@@ -509,8 +509,7 @@ class ServiceRuntimePreservationTest(unittest.TestCase):
             settings = Settings()
             layout = ensure_state_layout(settings.state_dir, settings=settings)
             runtime = ServiceRuntime(settings=settings, state_layout=layout)
-            initial = safe_load_status(layout.status_file, settings=settings)
-            runtime._write_running_status(initial, "2026-12-13T08:00:00+00:00")
+            runtime._begin_running_status("2026-12-13T08:00:00+00:00")
 
             server = CitationServiceHTTPServer(settings)
             self.addCleanup(server.server_close)
@@ -539,7 +538,7 @@ class ServiceRuntimePreservationTest(unittest.TestCase):
             settings2 = Settings()
             layout2 = ensure_state_layout(settings2.state_dir, settings=settings2)
             runtime2 = ServiceRuntime(settings=settings2, state_layout=layout2)
-            runtime2._write_running_status(status1, "2026-12-13T09:00:00+00:00")
+            runtime2._begin_running_status("2026-12-13T09:00:00+00:00")
 
             server2 = CitationServiceHTTPServer(settings2)
             self.addCleanup(server2.server_close)

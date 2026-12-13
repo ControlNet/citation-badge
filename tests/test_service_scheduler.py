@@ -45,8 +45,7 @@ class ServiceStatusConcurrencyTest(unittest.TestCase):
         self.addCleanup(server.server_close)
 
         status_file = server.state_layout.status_file
-        initial = safe_load_status(status_file, settings=settings)
-        server.runtime._write_running_status(initial, "2026-12-13T09:00:00+00:00")
+        initial = server.runtime._begin_running_status("2026-12-13T09:00:00+00:00")
 
         scheduler_loaded = threading.Event()
         runtime_finished = threading.Event()
