@@ -1035,9 +1035,9 @@ class CitationServiceRequestHandler(BaseHTTPRequestHandler):
         *,
         include_body: bool,
     ) -> None:
-        has_release, artifact_path = self._current_release_artifact_path(relative_parts)
+        has_release, body = self._read_current_release_artifact(relative_parts)
         if not has_release or (
-            relative_parts == ("citation.json",) and artifact_path is None
+            relative_parts == ("citation.json",) and body is None
         ):
             self._respond_json(
                 HTTPStatus.SERVICE_UNAVAILABLE,
@@ -1045,15 +1045,15 @@ class CitationServiceRequestHandler(BaseHTTPRequestHandler):
                 include_body=include_body,
             )
             return
-        if artifact_path is None:
+        if body is None:
             self._respond_text(
                 HTTPStatus.NOT_FOUND, "Not Found\n", include_body=include_body
             )
             return
 
-        self._respond_file(
+        self._respond_bytes(
             HTTPStatus.OK,
-            artifact_path,
+            body,
             content_type="application/json; charset=utf-8",
             include_body=include_body,
         )
@@ -1064,28 +1064,25 @@ class CitationServiceRequestHandler(BaseHTTPRequestHandler):
         *,
         include_body: bool,
     ) -> None:
-        _, artifact_path = self._current_release_artifact_path(relative_parts)
-        if artifact_path is None:
+        _, body = self._read_current_release_artifact(relative_parts)
+        if body is None:
             self._respond_text(
                 HTTPStatus.NOT_FOUND, "Not Found\n", include_body=include_body
             )
             return
 
-        self._respond_file(
+        self._respond_bytes(
             HTTPStatus.OK,
-            artifact_path,
+            body,
             content_type=SVG_CONTENT_TYPE,
             include_body=include_body,
         )
 
-    def _current_release_artifact_path(
+    def _resolve_release_artifact_path(
         self,
+        release_dir: str,
         relative_parts: tuple[str, ...],
-    ) -> tuple[bool, str | None]:
-        release_dir = current_release_path(self._service_server().settings.state_dir)
-        if release_dir is None:
-            return False, None
-
+    ) -> str | None:
         dist_root = os.path.realpath(os.path.join(release_dir, "dist"))
         artifact_path = os.path.realpath(os.path.join(dist_root, *relative_parts))
         try:
@@ -1093,12 +1090,40 @@ class CitationServiceRequestHandler(BaseHTTPRequestHandler):
                 os.path.commonpath([dist_root, artifact_path]) != dist_root
                 or artifact_path == dist_root
             ):
-                return True, None
+                return None
         except ValueError:
-            return True, None
-        if not os.path.isfile(artifact_path):
-            return True, None
-        return True, artifact_path
+            return None
+        return artifact_path
+
+    def _read_current_release_artifact(
+        self,
+        relative_parts: tuple[str, ...],
+    ) -> tuple[bool, bytes | None]:
+        state_dir = self._service_server().settings.state_dir
+        for _ in range(3):
+            release_dir = current_release_path(state_dir)
+            if release_dir is None:
+                return False, None
+
+            artifact_path = self._resolve_release_artifact_path(
+                release_dir, relative_parts
+            )
+            if artifact_path is None:
+                if current_release_path(state_dir) != release_dir:
+                    continue
+                return True, None
+
+            try:
+                with open(artifact_path, "rb") as handle:
+                    return True, handle.read()
+            except (FileNotFoundError, NotADirectoryError):
+                if current_release_path(state_dir) != release_dir:
+                    continue
+                return True, None
+            except IsADirectoryError:
+                return True, None
+
+        return current_release_path(state_dir) is not None, None
 
     def _respond_json(
         self,
@@ -1108,12 +1133,12 @@ class CitationServiceRequestHandler(BaseHTTPRequestHandler):
         include_body: bool,
     ) -> None:
         body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        if include_body:
-            self.wfile.write(body)
+        self._respond_bytes(
+            status,
+            body,
+            content_type="application/json; charset=utf-8",
+            include_body=include_body,
+        )
 
     def _respond_text(
         self,
@@ -1123,24 +1148,21 @@ class CitationServiceRequestHandler(BaseHTTPRequestHandler):
         include_body: bool,
     ) -> None:
         body = message.encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        if include_body:
-            self.wfile.write(body)
+        self._respond_bytes(
+            status,
+            body,
+            content_type="text/plain; charset=utf-8",
+            include_body=include_body,
+        )
 
-    def _respond_file(
+    def _respond_bytes(
         self,
         status: HTTPStatus,
-        file_path: str,
+        body: bytes,
         *,
         content_type: str,
         include_body: bool,
     ) -> None:
-        with open(file_path, "rb") as handle:
-            body = handle.read()
-
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))

@@ -1,3 +1,4 @@
+import builtins
 import http.client
 import json
 import os
@@ -6,6 +7,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from service.config import Settings
@@ -229,6 +231,115 @@ class ServiceRoutesTest(unittest.TestCase):
             with self.subTest(path=path):
                 status, _, _ = self._request(port, "GET", path)
                 self.assertEqual(status, 404)
+
+    def _stage_simple_release(
+        self,
+        run_name: str,
+        *,
+        citations: int,
+        include_removed_svg: bool = False,
+    ) -> Path:
+        staged = self.temp_dir / run_name
+        dist = staged / "dist"
+        profile_dir = dist / "id1"
+        profile_dir.mkdir(parents=True)
+        payload = {
+            "google_scholar": {"status": "success", "total_citations": citations},
+            "web_of_science": {"status": "skipped", "peer_reviews": 0},
+        }
+        (profile_dir / "citation.json").write_text(json.dumps(payload), encoding="utf-8")
+        (profile_dir / "all.svg").write_text(f"<svg>v{citations}</svg>", encoding="utf-8")
+        (dist / "citation.json").write_text(json.dumps(payload), encoding="utf-8")
+        (dist / "all.svg").write_text(f"<svg>v{citations}</svg>", encoding="utf-8")
+        if include_removed_svg:
+            (dist / "id1_removed.svg").write_text("<svg>removed</svg>", encoding="utf-8")
+            (profile_dir / "id1_removed.svg").write_text(
+                "<svg>removed</svg>", encoding="utf-8"
+            )
+        return staged
+
+    def test_request_racing_with_promotion_returns_complete_response_not_dropped_connection(self):
+        staged1 = self._stage_simple_release("promo-1", citations=10)
+        staged2 = self._stage_simple_release("promo-2", citations=20)
+        promote_release(str(self.state_dir), str(staged1))
+        port = self._start_server(scholar="id1")
+
+        real_open = builtins.open
+        promoted = False
+
+        def open_with_concurrent_promotion(file: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal promoted
+            if not promoted and isinstance(file, str) and "promo-1" in file and file.endswith("all.svg"):
+                promoted = True
+                promote_release(str(self.state_dir), str(staged2))
+            return real_open(file, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=open_with_concurrent_promotion):
+            status, headers, body = self._request(port, "GET", "/all.svg")
+
+        self.assertTrue(promoted)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "image/svg+xml")
+        self.assertEqual(body, b"<svg>v20</svg>")
+
+    def test_citation_json_and_removed_svg_racing_with_promotion_return_clean_http_responses(self):
+        staged1 = self._stage_simple_release(
+            "promo-json-1", citations=10, include_removed_svg=True
+        )
+        staged2 = self._stage_simple_release(
+            "promo-json-2", citations=25, include_removed_svg=False
+        )
+        staged3 = self._stage_simple_release(
+            "promo-json-3", citations=30, include_removed_svg=False
+        )
+        promote_release(str(self.state_dir), str(staged1))
+        port = self._start_server(scholar="id1")
+
+        real_open = builtins.open
+        promoted_for_removed = False
+
+        def promote_during_removed_svg(file: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal promoted_for_removed
+            if (
+                not promoted_for_removed
+                and isinstance(file, str)
+                and "promo-json-1" in file
+                and file.endswith("id1_removed.svg")
+            ):
+                promoted_for_removed = True
+                promote_release(str(self.state_dir), str(staged2))
+            return real_open(file, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=promote_during_removed_svg):
+            status, _, _ = self._request(port, "GET", "/id1/id1_removed.svg")
+
+        self.assertTrue(promoted_for_removed)
+        self.assertEqual(status, 404)
+
+        promoted_for_json = False
+
+        def promote_during_json(file: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal promoted_for_json
+            if (
+                not promoted_for_json
+                and isinstance(file, str)
+                and "promo-json-2" in file
+                and file.endswith("citation.json")
+            ):
+                promoted_for_json = True
+                promote_release(str(self.state_dir), str(staged3))
+            return real_open(file, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=promote_during_json):
+            status, headers, body = self._request(port, "GET", "/citation.json")
+
+        self.assertTrue(promoted_for_json)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "application/json; charset=utf-8")
+        self.assertEqual(
+            json.loads(body.decode("utf-8"))["google_scholar"]["total_citations"],
+            30,
+        )
 
 
 if __name__ == "__main__":
