@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
@@ -190,6 +192,140 @@ def _default_worker_script_path() -> str:
     return os.path.join(os.path.dirname(os.path.dirname(__file__)), "main.py")
 
 
+@dataclass(frozen=True)
+class _CitationSnapshot:
+    exists: bool
+    generated_at: str | None
+    payload: Mapping[str, Any] | None
+    fingerprint: tuple[bytes, int, int] | None
+
+
+@dataclass(frozen=True)
+class _DistSnapshot:
+    root: _CitationSnapshot
+    review_fingerprint: tuple[bytes, int, int] | None
+    profiles: dict[str, _CitationSnapshot]
+
+
+@dataclass(frozen=True)
+class _RefreshEvaluation:
+    should_promote: bool
+    google_scholar_fresh: bool
+    google_scholar_error: str
+    peer_review_fresh: bool
+    peer_review_error: str
+
+
+def _file_fingerprint(path: str) -> tuple[bytes, int, int] | None:
+    try:
+        stat_result = os.stat(path)
+        with open(path, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).digest()
+    except OSError:
+        return None
+    return (digest, stat_result.st_ino, stat_result.st_mtime_ns)
+
+
+def _read_citation_snapshot(path: str) -> _CitationSnapshot:
+    fingerprint = _file_fingerprint(path)
+    if fingerprint is None:
+        return _CitationSnapshot(
+            exists=False,
+            generated_at=None,
+            payload=None,
+            fingerprint=None,
+        )
+
+    try:
+        payload = _storage_module().load_json_file(path)
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        payload = None
+
+    if not isinstance(payload, Mapping):
+        return _CitationSnapshot(
+            exists=True,
+            generated_at=None,
+            payload=None,
+            fingerprint=fingerprint,
+        )
+
+    raw_generated_at = payload.get("generated_at")
+    generated_at = (
+        raw_generated_at.strip()
+        if isinstance(raw_generated_at, str) and raw_generated_at.strip()
+        else None
+    )
+    return _CitationSnapshot(
+        exists=True,
+        generated_at=generated_at,
+        payload=payload,
+        fingerprint=fingerprint,
+    )
+
+
+def _snapshot_dist(dist_dir: str, scholar_ids: list[str]) -> _DistSnapshot:
+    return _DistSnapshot(
+        root=_read_citation_snapshot(os.path.join(dist_dir, "citation.json")),
+        review_fingerprint=_file_fingerprint(os.path.join(dist_dir, "review.svg")),
+        profiles={
+            scholar_id: _read_citation_snapshot(
+                os.path.join(dist_dir, scholar_id, "citation.json")
+            )
+            for scholar_id in scholar_ids
+        },
+    )
+
+
+def _parse_worker_stdout(
+    stdout: str,
+    scholar_ids: list[str],
+) -> tuple[dict[str, str], dict[str, list[str]], str | None, bool]:
+    profile_errors: dict[str, str] = {}
+    badge_errors: dict[str, list[str]] = {}
+    peer_review_error: str | None = None
+    peer_review_generated = False
+
+    peer_error_prefix = "An error occurred during peer review processing: "
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line == "Review badge generated":
+            peer_review_generated = True
+            continue
+        if line.startswith(peer_error_prefix):
+            peer_review_error = (
+                line[len(peer_error_prefix) :].strip() or "Peer review refresh failed"
+            )
+            continue
+
+        for scholar_id in scholar_ids:
+            skip_suffix = f", skip google scholar badges for {scholar_id}"
+            if line.endswith(skip_suffix):
+                reason = line[: -len(skip_suffix)].strip()
+                profile_errors[scholar_id] = (
+                    reason or f"Google Scholar refresh failed for {scholar_id}"
+                )
+                break
+
+            unexpected_prefix = (
+                f"An unexpected error occurred with Google Scholar profile {scholar_id}: "
+            )
+            if line.startswith(unexpected_prefix):
+                reason = line[len(unexpected_prefix) :].strip()
+                profile_errors[scholar_id] = (
+                    reason or f"Google Scholar refresh failed for {scholar_id}"
+                )
+                break
+
+            badge_marker = f" for {scholar_id}: "
+            if line.startswith("Failed to generate badge ") and badge_marker in line:
+                badge_errors.setdefault(scholar_id, []).append(line)
+                break
+
+    return profile_errors, badge_errors, peer_review_error, peer_review_generated
+
+
 class ServiceRuntime:
     """Own refresh execution, staged promotion, and worker shutdown wiring."""
 
@@ -277,7 +413,8 @@ class ServiceRuntime:
             self.settings.state_dir,
         )
 
-        if not self.settings.scholar:
+        scholar_ids = self.settings.scholar_ids
+        if not scholar_ids:
             finished_at = _timestamp_now()
             service_status = self._failure_service_status()
             _LOGGER.warning(
@@ -301,6 +438,10 @@ class ServiceRuntime:
         completed: subprocess.CompletedProcess[str] | None = None
 
         try:
+            staged_dist_dir = os.path.join(staged_run_dir, "dist")
+            self._seed_staged_dist(staged_dist_dir)
+            pre_snapshot = _snapshot_dist(staged_dist_dir, scholar_ids)
+
             worker_stop_event = threading.Event()
             argv = build_worker_argv(
                 scholar=self.settings.scholar,
@@ -346,25 +487,43 @@ class ServiceRuntime:
                     "Staged release is incomplete; expected dist/citation.json and dist/all.svg"
                 )
 
-            citation_payload = self._load_staged_citation_payload(staged_run_dir)
-            promote_release(self.settings.state_dir, staged_run_dir)
-            _LOGGER.info(
-                "promotion completed: trigger=%s staged_run_dir=%s current_release=%s",
-                trigger_reason,
-                staged_run_dir,
-                current_release_path(self.settings.state_dir),
+            post_snapshot = _snapshot_dist(staged_dist_dir, scholar_ids)
+            evaluation = self._evaluate_refresh_run(
+                scholar_ids=scholar_ids,
+                pre_snapshot=pre_snapshot,
+                post_snapshot=post_snapshot,
+                stdout=completed.stdout,
             )
-            self._write_terminal_status(
-                service_status="ready",
+            if evaluation.should_promote:
+                promote_release(self.settings.state_dir, staged_run_dir)
+                _LOGGER.info(
+                    "promotion completed: trigger=%s staged_run_dir=%s current_release=%s",
+                    trigger_reason,
+                    staged_run_dir,
+                    current_release_path(self.settings.state_dir),
+                )
+            else:
+                _LOGGER.warning(
+                    "promotion skipped: trigger=%s reason=no_fresh_source_updates",
+                    trigger_reason,
+                )
+
+            service_status = (
+                "ready"
+                if evaluation.google_scholar_fresh and evaluation.peer_review_fresh
+                else self._failure_service_status()
+            )
+            self._write_evaluated_terminal_status(
+                service_status=service_status,
                 previous_status=previous_status,
                 attempted_at=attempted_at,
                 finished_at=_timestamp_now(),
-                citation_payload=citation_payload,
-                fallback_error="Refresh succeeded without source metadata",
+                evaluation=evaluation,
             )
             _LOGGER.info(
-                "refresh succeeded: trigger=%s service_status=ready",
+                "refresh completed: trigger=%s service_status=%s",
                 trigger_reason,
+                service_status,
             )
         except Exception as error:
             citation_payload = self._load_staged_citation_payload(staged_run_dir)
@@ -415,6 +574,165 @@ class ServiceRuntime:
             stop_event.set()
         if process is not None and process.poll() is None:
             terminate_worker_process(process)
+
+    def _seed_staged_dist(self, staged_dist_dir: str) -> None:
+        previous_release_dir = current_release_path(self.settings.state_dir)
+        if previous_release_dir is None:
+            return
+        previous_dist_dir = os.path.join(previous_release_dir, "dist")
+        if not os.path.isdir(previous_dist_dir):
+            return
+        shutil.copytree(
+            previous_dist_dir,
+            staged_dist_dir,
+            ignore=shutil.ignore_patterns(".staging", ".git"),
+        )
+
+    def _evaluate_refresh_run(
+        self,
+        *,
+        scholar_ids: list[str],
+        pre_snapshot: _DistSnapshot,
+        post_snapshot: _DistSnapshot,
+        stdout: str,
+    ) -> _RefreshEvaluation:
+        (
+            profile_errors,
+            badge_errors,
+            peer_review_stdout_error,
+            peer_review_generated,
+        ) = _parse_worker_stdout(stdout, scholar_ids)
+
+        any_profile_refreshed = False
+        gs_errors: list[str] = []
+
+        for scholar_id in scholar_ids:
+            pre_profile = pre_snapshot.profiles[scholar_id]
+            post_profile = post_snapshot.profiles[scholar_id]
+            if (
+                len(scholar_ids) == 1
+                and not pre_profile.exists
+                and not post_profile.exists
+            ):
+                pre_profile = pre_snapshot.root
+                post_profile = post_snapshot.root
+
+            if scholar_id in profile_errors:
+                gs_errors.append(f"{scholar_id}: {profile_errors[scholar_id]}")
+                continue
+
+            if not _source_succeeded(post_profile.payload, "google_scholar"):
+                error = _source_error(
+                    post_profile.payload,
+                    "google_scholar",
+                    "Google Scholar refresh failed",
+                )
+                gs_errors.append(f"{scholar_id}: {error}")
+                continue
+
+            if not pre_profile.exists:
+                refreshed = True
+            elif (
+                pre_profile.generated_at is not None
+                and post_profile.generated_at is not None
+            ):
+                refreshed = post_profile.generated_at != pre_profile.generated_at
+            else:
+                refreshed = post_profile.fingerprint != pre_profile.fingerprint
+
+            if not refreshed:
+                gs_errors.append(
+                    f"{scholar_id}: previous data preserved (not refreshed)"
+                )
+                continue
+
+            any_profile_refreshed = True
+            if scholar_id in badge_errors:
+                gs_errors.append(f"{scholar_id}: {'; '.join(badge_errors[scholar_id])}")
+
+        google_scholar_fresh = not gs_errors
+        google_scholar_error = "; ".join(gs_errors)
+
+        peer_review_refreshed = False
+        peer_review_fresh = True
+        peer_review_error = ""
+        if self.settings.peer_review_enabled:
+            if peer_review_stdout_error is not None:
+                peer_review_fresh = False
+                peer_review_error = peer_review_stdout_error
+            elif peer_review_generated:
+                peer_review_refreshed = True
+                peer_review_fresh = True
+            elif not _source_succeeded(post_snapshot.root.payload, "web_of_science"):
+                peer_review_fresh = False
+                peer_review_error = _source_error(
+                    post_snapshot.root.payload,
+                    "web_of_science",
+                    "Peer review refresh failed",
+                )
+            elif not _source_succeeded(pre_snapshot.root.payload, "web_of_science"):
+                peer_review_refreshed = True
+                peer_review_fresh = True
+            elif (
+                post_snapshot.review_fingerprint != pre_snapshot.review_fingerprint
+                or _source_payload(post_snapshot.root.payload, "web_of_science")
+                != _source_payload(pre_snapshot.root.payload, "web_of_science")
+            ):
+                peer_review_refreshed = True
+                peer_review_fresh = True
+            elif any_profile_refreshed:
+                peer_review_refreshed = True
+                peer_review_fresh = True
+            else:
+                peer_review_fresh = False
+                peer_review_error = "Peer review was not refreshed (previous data preserved)"
+
+        return _RefreshEvaluation(
+            should_promote=any_profile_refreshed or peer_review_refreshed,
+            google_scholar_fresh=google_scholar_fresh,
+            google_scholar_error=google_scholar_error,
+            peer_review_fresh=peer_review_fresh,
+            peer_review_error=peer_review_error,
+        )
+
+    def _write_evaluated_terminal_status(
+        self,
+        *,
+        service_status: str,
+        previous_status: Mapping[str, Any],
+        attempted_at: str,
+        finished_at: str,
+        evaluation: _RefreshEvaluation,
+    ) -> dict[str, Any]:
+        payload = self._load_status()
+        payload["service"]["status"] = service_status
+        previous_gs = previous_status.get("sources", {}).get("google_scholar")
+        if evaluation.google_scholar_fresh:
+            payload["sources"]["google_scholar"] = _successful_source_state(
+                attempted_at, finished_at
+            )
+        else:
+            payload["sources"]["google_scholar"] = google_scholar_failure_result(
+                evaluation.google_scholar_error or "Google Scholar refresh incomplete",
+                attempted_at=attempted_at,
+                previous=previous_gs,
+            )
+
+        previous_wos = previous_status.get("sources", {}).get("web_of_science")
+        if not self.settings.peer_review_enabled:
+            payload["sources"]["web_of_science"] = _disabled_source_state(previous_wos)
+        elif evaluation.peer_review_fresh:
+            payload["sources"]["web_of_science"] = _successful_source_state(
+                attempted_at, finished_at
+            )
+        else:
+            payload["sources"]["web_of_science"] = web_of_science_failure_result(
+                evaluation.peer_review_error or "Peer review refresh failed",
+                attempted_at=attempted_at,
+                previous=previous_wos,
+                enable_wos=True,
+            )
+        return self._save_status(payload)
 
     def _failure_service_status(self) -> str:
         return "stale" if current_release_path(self.settings.state_dir) else "failed"

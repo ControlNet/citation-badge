@@ -1,0 +1,319 @@
+import json
+import os
+import shutil
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+from service.config import Settings
+from service.promote import current_release_path
+from service.server import ServiceRuntime
+from service.storage import ensure_state_layout, safe_load_status
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+MAIN_PATH = REPO_ROOT / "main.py"
+
+
+def _write_offline_main_standin(script_path: Path) -> Path:
+    """Write a stand-in worker that mocks scholarly/requests offline and invokes main.py."""
+
+    script_path.write_text(
+        textwrap.dedent(
+            f"""
+            import json
+            import os
+            import runpy
+            import sys
+            import types
+
+            sys.path.insert(0, {str(REPO_ROOT)!r})
+
+            scenario_path = os.environ["TEST_WORKER_SCENARIO"]
+            with open(scenario_path, "r", encoding="utf-8") as handle:
+                scenario = json.load(handle)
+
+            class FakeMaxTriesExceededException(Exception):
+                pass
+
+            class FakeScholarly:
+                def fill(self, author_seed, sections=None, sortby=None):
+                    scholar_id = author_seed["scholar_id"]
+                    entry = scenario["authors"][scholar_id]
+                    if "error" in entry:
+                        raise RuntimeError(entry["error"])
+                    citations = entry["citations"]
+                    return {{
+                        "citedby": citations,
+                        "citedby5y": max(0, citations - 1),
+                        "hindex": 4,
+                        "hindex5y": 3,
+                        "i10index": 2,
+                        "i10index5y": 1,
+                        "cites_per_year": {{"2026": citations}},
+                        "publications": [
+                            {{
+                                "author_pub_id": f"{{scholar_id}}:paper",
+                                "num_citations": citations // 2,
+                                "bib": {{
+                                    "title": f"Paper {{scholar_id}}",
+                                    "pub_year": "2026",
+                                    "citation": "Example Journal 2026",
+                                    "author_line": "A Author",
+                                }},
+                            }}
+                        ],
+                    }}
+
+            class FakePublicationParser:
+                def _citation_pub(self, data, publication):
+                    return publication
+
+            class FakeResponse:
+                def __init__(self, url, status_code=200, content=None):
+                    self.status_code = status_code
+                    self.content = (
+                        f"<svg>{{url}}</svg>".encode("utf-8")
+                        if content is None
+                        else content
+                    )
+
+                def raise_for_status(self):
+                    if self.status_code >= 400:
+                        raise RuntimeError(f"HTTP {{self.status_code}}")
+
+            def fake_get(url, **kwargs):
+                if scenario.get("fail_review_badge") and "peer reviews-" in url:
+                    raise ConnectionError(scenario["fail_review_badge"])
+                return FakeResponse(url)
+
+            sys.modules["requests"] = types.SimpleNamespace(get=fake_get)
+            sys.modules["scholarly"] = types.SimpleNamespace(scholarly=FakeScholarly())
+            sys.modules["scholarly._proxy_generator"] = types.SimpleNamespace(
+                MaxTriesExceededException=FakeMaxTriesExceededException
+            )
+            sys.modules["scholarly.publication_parser"] = types.SimpleNamespace(
+                PublicationParser=FakePublicationParser
+            )
+
+            runpy.run_path({str(MAIN_PATH)!r}, run_name="__main__")
+            """
+        ),
+        encoding="utf-8",
+    )
+    return script_path
+
+
+class ServiceRuntimePreservationTest(unittest.TestCase):
+    temp_dir: Path = Path()
+    state_dir: Path = Path()
+    worker_script: Path = Path()
+    scenario_file: Path = Path()
+
+    def setUp(self):
+        self.temp_dir = Path(tempfile.mkdtemp(prefix="citation-runtime-test-"))
+        self.state_dir = self.temp_dir / "state"
+        self.state_dir.mkdir()
+        self.worker_script = _write_offline_main_standin(
+            self.temp_dir / "offline_worker.py"
+        )
+        self.scenario_file = self.temp_dir / "scenario.json"
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _run_refresh(
+        self,
+        *,
+        scholar: str,
+        scenario: dict[str, Any],
+        peer_review: str | None = None,
+    ) -> dict[str, Any]:
+        self.scenario_file.write_text(json.dumps(scenario), encoding="utf-8")
+        env = {
+            "STATE_DIR": str(self.state_dir),
+            "SCHOLAR": scholar,
+            "REFRESH_ON_STARTUP": "false",
+            "TEST_WORKER_SCENARIO": str(self.scenario_file),
+        }
+        if peer_review is not None:
+            env["PEER_REVIEW"] = peer_review
+
+        with patch.dict(os.environ, env, clear=True):
+            settings = Settings()
+            layout = ensure_state_layout(settings.state_dir, settings=settings)
+            runtime = ServiceRuntime(
+                settings=settings,
+                state_layout=layout,
+                worker_python_executable=sys.executable,
+                worker_script_path=str(self.worker_script),
+            )
+            runtime.refresh("manual")
+            return safe_load_status(layout.status_file, settings=settings)
+
+    def test_partial_profile_failure_preserves_prior_profile_files_and_marks_status_stale(self):
+        status1 = self._run_refresh(
+            scholar="id1,id2",
+            scenario={"authors": {"id1": {"citations": 12}, "id2": {"citations": 20}}},
+        )
+        self.assertEqual(status1["service"]["status"], "ready")
+        self.assertEqual(status1["sources"]["google_scholar"]["status"], "success")
+        run1_success_at = status1["sources"]["google_scholar"]["last_success_at"]
+        self.assertIsNotNone(run1_success_at)
+
+        status2 = self._run_refresh(
+            scholar="id1,id2",
+            scenario={
+                "authors": {
+                    "id1": {"citations": 15},
+                    "id2": {"error": "scholar down"},
+                }
+            },
+        )
+
+        release_dir = current_release_path(str(self.state_dir))
+        assert release_dir is not None
+        dist = Path(release_dir) / "dist"
+        self.assertEqual(
+            json.loads((dist / "citation.json").read_text(encoding="utf-8"))[
+                "google_scholar"
+            ]["total_citations"],
+            15,
+        )
+        self.assertTrue((dist / "id2" / "citation.json").is_file())
+        self.assertTrue((dist / "id2" / "all.svg").is_file())
+        self.assertTrue((dist / "id2" / "id2_paper.svg").is_file())
+        self.assertEqual(
+            json.loads((dist / "id2" / "citation.json").read_text(encoding="utf-8"))[
+                "google_scholar"
+            ]["total_citations"],
+            20,
+        )
+
+        self.assertEqual(status2["service"]["status"], "stale")
+        self.assertEqual(status2["sources"]["google_scholar"]["status"], "stale")
+        self.assertEqual(
+            status2["sources"]["google_scholar"]["last_success_at"], run1_success_at
+        )
+        self.assertIn("id2", status2["sources"]["google_scholar"]["last_error"])
+
+    def test_review_badge_failure_preserves_prior_review_svg_and_marks_status_stale(self):
+        status1 = self._run_refresh(
+            scholar="id1",
+            peer_review="12",
+            scenario={"authors": {"id1": {"citations": 12}}},
+        )
+        self.assertEqual(status1["service"]["status"], "ready")
+        self.assertEqual(status1["sources"]["web_of_science"]["status"], "success")
+        run1_wos_success_at = status1["sources"]["web_of_science"]["last_success_at"]
+
+        release1 = current_release_path(str(self.state_dir))
+        assert release1 is not None
+        old_review_bytes = (Path(release1) / "dist" / "review.svg").read_bytes()
+
+        status2 = self._run_refresh(
+            scholar="id1",
+            peer_review="12",
+            scenario={
+                "authors": {"id1": {"citations": 14}},
+                "fail_review_badge": "shields connection reset",
+            },
+        )
+
+        release2 = current_release_path(str(self.state_dir))
+        assert release2 is not None
+        dist = Path(release2) / "dist"
+        self.assertEqual(
+            json.loads((dist / "citation.json").read_text(encoding="utf-8"))[
+                "google_scholar"
+            ]["total_citations"],
+            14,
+        )
+        self.assertEqual((dist / "review.svg").read_bytes(), old_review_bytes)
+        self.assertEqual((dist / "id1" / "review.svg").read_bytes(), old_review_bytes)
+
+        self.assertEqual(status2["service"]["status"], "stale")
+        self.assertEqual(status2["sources"]["google_scholar"]["status"], "success")
+        self.assertEqual(status2["sources"]["web_of_science"]["status"], "stale")
+        self.assertEqual(
+            status2["sources"]["web_of_science"]["last_success_at"],
+            run1_wos_success_at,
+        )
+        self.assertIn(
+            "shields connection reset",
+            status2["sources"]["web_of_science"]["last_error"],
+        )
+
+    def test_total_profile_failure_preserves_release_without_churn_and_marks_stale(self):
+        status1 = self._run_refresh(
+            scholar="id1,id2",
+            scenario={"authors": {"id1": {"citations": 12}, "id2": {"citations": 20}}},
+        )
+        run1_release = current_release_path(str(self.state_dir))
+        run1_success_at = status1["sources"]["google_scholar"]["last_success_at"]
+
+        status2 = self._run_refresh(
+            scholar="id1,id2",
+            scenario={
+                "authors": {
+                    "id1": {"error": "scholar down"},
+                    "id2": {"error": "scholar down"},
+                }
+            },
+        )
+
+        self.assertEqual(current_release_path(str(self.state_dir)), run1_release)
+        self.assertEqual(status2["service"]["status"], "stale")
+        self.assertEqual(status2["sources"]["google_scholar"]["status"], "stale")
+        self.assertEqual(
+            status2["sources"]["google_scholar"]["last_success_at"], run1_success_at
+        )
+
+    def test_first_profile_failure_with_second_success_updates_second_and_recovers(self):
+        self._run_refresh(
+            scholar="id1,id2",
+            scenario={"authors": {"id1": {"citations": 12}, "id2": {"citations": 20}}},
+        )
+
+        status2 = self._run_refresh(
+            scholar="id1,id2",
+            scenario={
+                "authors": {
+                    "id1": {"error": "parse error"},
+                    "id2": {"citations": 25},
+                }
+            },
+        )
+        release2 = current_release_path(str(self.state_dir))
+        assert release2 is not None
+        dist2 = Path(release2) / "dist"
+        self.assertEqual(
+            json.loads((dist2 / "citation.json").read_text(encoding="utf-8"))[
+                "google_scholar"
+            ]["total_citations"],
+            12,
+        )
+        self.assertEqual(
+            json.loads((dist2 / "id2" / "citation.json").read_text(encoding="utf-8"))[
+                "google_scholar"
+            ]["total_citations"],
+            25,
+        )
+        self.assertEqual(status2["service"]["status"], "stale")
+        self.assertEqual(status2["sources"]["google_scholar"]["status"], "stale")
+        self.assertIn("id1", status2["sources"]["google_scholar"]["last_error"])
+
+        status3 = self._run_refresh(
+            scholar="id1,id2",
+            scenario={"authors": {"id1": {"citations": 16}, "id2": {"citations": 26}}},
+        )
+        self.assertEqual(status3["service"]["status"], "ready")
+        self.assertEqual(status3["sources"]["google_scholar"]["status"], "success")
+
+
+if __name__ == "__main__":
+    unittest.main()
