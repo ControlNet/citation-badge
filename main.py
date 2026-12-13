@@ -5,6 +5,7 @@ import json
 import multiprocessing
 import os
 import shutil
+import time
 import traceback
 from datetime import datetime
 from pathlib import Path
@@ -28,6 +29,11 @@ STAGING_DIR = DIST_DIR / ".staging"
 # public_access) cost extra Google Scholar requests per profile.
 PROFILE_SECTIONS = ("basics", "indices", "counts", "publications")
 BADGE_TIMEOUT_SECONDS = 30
+# All badge downloads of one run share this budget. shields.io normally answers
+# in about 0.1 s; once a slow shields.io has used the budget up, the remaining
+# badges keep their previously published file.
+BADGE_BUDGET_SECONDS = 300
+_badge_seconds_spent = 0.0
 
 
 class ScholarProfileTimeout(TimeoutError):
@@ -90,10 +96,19 @@ def _new_citation_metadata() -> dict:
 
 
 def _write_badge(path: Path, label: str, value: str, color: str) -> None:
-    response = requests.get(
-        f"https://img.shields.io/badge/{label}-{value}-_.svg?color={color}&style=flat-square",
-        timeout=BADGE_TIMEOUT_SECONDS,
-    )
+    global _badge_seconds_spent
+    if _badge_seconds_spent >= BADGE_BUDGET_SECONDS:
+        raise TimeoutError(
+            f"badge downloads already took {BADGE_BUDGET_SECONDS} s in this run"
+        )
+    started = time.monotonic()
+    try:
+        response = requests.get(
+            f"https://img.shields.io/badge/{label}-{value}-_.svg?color={color}&style=flat-square",
+            timeout=BADGE_TIMEOUT_SECONDS,
+        )
+    finally:
+        _badge_seconds_spent += time.monotonic() - started
     response.raise_for_status()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(response.content)

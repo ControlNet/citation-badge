@@ -9,6 +9,7 @@ import tempfile
 import time
 import types
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -576,6 +577,42 @@ class MultiProfileCliTest(unittest.TestCase):
         self.assertEqual(id2_data["google_scholar"]["total_citations"], 22)
         summary = (self.temp_dir / "summary.md").read_text(encoding="utf-8")
         self.assertIn("badge", summary.lower())
+
+    def test_slow_badge_downloads_stop_at_run_budget_and_keep_previous_badges(self):
+        self.temp_dir, _ = self.run_main(
+            "id1,id2",
+            {"id1": self.author("id1", 12), "id2": self.author("id2", 20)},
+        )
+        dist = self.temp_dir / "dist"
+        old_id2_all_svg = (dist / "id2" / "all.svg").read_bytes()
+
+        badge_requests = []
+        clock_offset = [0.0]
+        real_monotonic = time.monotonic
+
+        def slow_badge(_url, _response_cls):
+            # Each download appears to take 200 s without the test waiting.
+            clock_offset[0] += 200
+            return None
+
+        with mock.patch("time.monotonic", lambda: real_monotonic() + clock_offset[0]):
+            _, output = self.run_main(
+                "id1,id2",
+                {"id1": self.author("id1", 14), "id2": self.author("id2", 22)},
+                workdir=self.temp_dir,
+                badge_handler=slow_badge,
+                badge_requests=badge_requests,
+            )
+
+        # id1's two downloads use up the budget, so id2 makes no request.
+        self.assertEqual(len(badge_requests), 2)
+        self.assertIn(b"citations-14-", (dist / "id1" / "all.svg").read_bytes())
+        self.assertEqual((dist / "id2" / "all.svg").read_bytes(), old_id2_all_svg)
+        id2_data = json.loads((dist / "id2" / "citation.json").read_text(encoding="utf-8"))
+        self.assertEqual(id2_data["google_scholar"]["total_citations"], 22)
+        self.assertIn("Failed to generate badge all.svg for id2", output)
+        summary = (self.temp_dir / "summary.md").read_text(encoding="utf-8")
+        self.assertIn("2 badge download(s) failed", summary)
 
     def test_failed_review_badge_request_leaves_existing_review_badge_untouched(self):
         self.temp_dir, _ = self.run_main(
