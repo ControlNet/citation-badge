@@ -95,8 +95,15 @@ def _atomic_switch_current(current_pointer: str, release_dir: str) -> None:
 
 
 def _is_managed_release(releases_dir: str, release_dir: str) -> bool:
+    resolved_releases_dir = os.path.realpath(os.fspath(releases_dir))
+    resolved_release_dir = os.path.realpath(os.fspath(release_dir))
+    if resolved_release_dir == resolved_releases_dir:
+        return False
     try:
-        return os.path.commonpath([releases_dir, release_dir]) == releases_dir
+        return (
+            os.path.commonpath([resolved_releases_dir, resolved_release_dir])
+            == resolved_releases_dir
+        )
     except ValueError:
         return False
 
@@ -106,7 +113,7 @@ def _delete_previous_release(
 ) -> None:
     if previous_release_dir is None:
         return
-    if previous_release_dir == release_dir:
+    if os.path.realpath(previous_release_dir) == os.path.realpath(release_dir):
         return
     if not _is_managed_release(layout.releases_dir, previous_release_dir):
         _LOGGER.warning(

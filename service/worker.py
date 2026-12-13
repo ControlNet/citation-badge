@@ -7,13 +7,14 @@ from datetime import datetime, timezone
 import os
 import signal
 import subprocess
+import sys
 import time
 import threading
 from typing import Any
 
 from .config import DEFAULT_PROFILE_TIMEOUT_SECONDS
 
-PYTHON_EXECUTABLE = "python"
+PYTHON_EXECUTABLE = sys.executable or "python"
 MAIN_SCRIPT_PATH = "/app/main.py"
 DIST_DIRNAME = "dist"
 CI_BATCH_ONLY_FILENAMES = frozenset({"citation_updated.flag", "summary.md"})

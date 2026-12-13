@@ -32,6 +32,7 @@ from service.promote import (
 )
 from service.scheduler import create_service_scheduler
 from service.worker import (
+    PYTHON_EXECUTABLE,
     WorkerShutdownError,
     build_worker_argv,
     google_scholar_failure_result,
@@ -337,7 +338,7 @@ class ServiceRuntime:
         *,
         settings: Settings,
         state_layout: Any,
-        worker_python_executable: str = "python",
+        worker_python_executable: str = PYTHON_EXECUTABLE,
         worker_script_path: str | None = None,
         status_lock: threading.Lock | None = None,
     ) -> None:
@@ -957,7 +958,7 @@ class CitationServiceHTTPServer(ThreadingHTTPServer):
         self,
         settings: Settings,
         *,
-        worker_python_executable: str = "python",
+        worker_python_executable: str = PYTHON_EXECUTABLE,
         worker_script_path: str | None = None,
     ) -> None:
         self.settings = settings
@@ -1227,7 +1228,7 @@ class CitationServiceRequestHandler(BaseHTTPRequestHandler):
 def create_server(
     settings: Settings | None = None,
     *,
-    worker_python_executable: str = "python",
+    worker_python_executable: str = PYTHON_EXECUTABLE,
     worker_script_path: str | None = None,
 ) -> CitationServiceHTTPServer:
     """Build the service server with resolved runtime settings."""
