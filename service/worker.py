@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 import os
+import signal
 import subprocess
 import time
 import threading
@@ -19,6 +20,8 @@ GOOGLE_SCHOLAR_SOURCE = "google_scholar"
 WEB_OF_SCIENCE_SOURCE = "web_of_science"
 SUPPORTED_SOURCES = frozenset({GOOGLE_SCHOLAR_SOURCE, WEB_OF_SCIENCE_SOURCE})
 PROCESS_POLL_INTERVAL_SECONDS = 0.2
+SHUTDOWN_GRACE_SECONDS = 5
+POST_KILL_WAIT_SECONDS = 5
 PROFILE_TIMEOUT_SECONDS = 180
 
 ProcessStartedCallback = Callable[[subprocess.Popen[str]], None]
@@ -178,6 +181,46 @@ def web_of_science_failure_result(
     )
 
 
+def _decode_stream(value: str | bytes | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
+def terminate_worker_process(
+    process: subprocess.Popen[str],
+    sig: int = signal.SIGTERM,
+) -> None:
+    """Signal the worker's process group so forked children are also stopped."""
+
+    try:
+        os.killpg(process.pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def _drain_after_kill(
+    process: subprocess.Popen[str],
+    timeout_seconds: float,
+) -> tuple[str, str]:
+    try:
+        return process.communicate(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired as exc:
+        for pipe in (process.stdout, process.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        try:
+            process.wait(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            pass
+        return _decode_stream(exc.output), _decode_stream(exc.stderr)
+
+
 def run_worker_subprocess(
     argv: Sequence[str],
     *,
@@ -213,6 +256,7 @@ def run_worker_subprocess(
             stderr=subprocess.PIPE,
             text=True,
             shell=False,
+            start_new_session=True,
         )
 
         if started_callback is not None:
@@ -221,20 +265,17 @@ def run_worker_subprocess(
         deadline = time.monotonic() + timeout_seconds
         while True:
             if stop_event is not None and stop_event.is_set():
-                if process.poll() is None:
-                    try:
-                        process.terminate()
-                    except ProcessLookupError:
-                        pass
+                terminate_worker_process(process, signal.SIGTERM)
                 try:
-                    stdout, stderr = process.communicate(timeout=5)
+                    stdout, stderr = process.communicate(
+                        timeout=SHUTDOWN_GRACE_SECONDS
+                    )
                 except subprocess.TimeoutExpired:
-                    if process.poll() is None:
-                        try:
-                            process.kill()
-                        except ProcessLookupError:
-                            pass
-                    stdout, stderr = process.communicate()
+                    terminate_worker_process(process, signal.SIGKILL)
+                    stdout, stderr = _drain_after_kill(
+                        process,
+                        POST_KILL_WAIT_SECONDS,
+                    )
                 raise WorkerShutdownError(
                     stdout=stdout,
                     stderr=stderr,
@@ -243,12 +284,11 @@ def run_worker_subprocess(
 
             remaining_seconds = deadline - time.monotonic()
             if remaining_seconds <= 0:
-                if process.poll() is None:
-                    try:
-                        process.kill()
-                    except ProcessLookupError:
-                        pass
-                stdout, stderr = process.communicate()
+                terminate_worker_process(process, signal.SIGKILL)
+                stdout, stderr = _drain_after_kill(
+                    process,
+                    POST_KILL_WAIT_SECONDS,
+                )
                 raise subprocess.TimeoutExpired(
                     list(argv),
                     timeout_seconds,
@@ -286,7 +326,10 @@ __all__ = [
     "get_worker_dist_dir",
     "google_scholar_failure_result",
     "record_failure_result",
+    "POST_KILL_WAIT_SECONDS",
+    "SHUTDOWN_GRACE_SECONDS",
     "run_worker_subprocess",
+    "terminate_worker_process",
     "WorkerShutdownError",
     "web_of_science_failure_result",
 ]

@@ -33,6 +33,7 @@ from service.worker import (
     build_worker_argv,
     google_scholar_failure_result,
     run_worker_subprocess,
+    terminate_worker_process,
     web_of_science_failure_result,
 )
 
@@ -412,10 +413,7 @@ class ServiceRuntime:
         if stop_event is not None:
             stop_event.set()
         if process is not None and process.poll() is None:
-            try:
-                process.terminate()
-            except ProcessLookupError:
-                pass
+            terminate_worker_process(process)
 
     def _failure_service_status(self) -> str:
         return "stale" if current_release_path(self.settings.state_dir) else "failed"
@@ -540,10 +538,7 @@ class ServiceRuntime:
             if self._shutdown_requested.is_set():
                 stop_event.set()
                 if process.poll() is None:
-                    try:
-                        process.terminate()
-                    except ProcessLookupError:
-                        pass
+                    terminate_worker_process(process)
 
     def _clear_active_worker(self) -> None:
         with self._active_worker_lock:
