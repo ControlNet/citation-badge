@@ -314,6 +314,105 @@ class ServiceRuntimePreservationTest(unittest.TestCase):
         self.assertEqual(status3["service"]["status"], "ready")
         self.assertEqual(status3["sources"]["google_scholar"]["status"], "success")
 
+    def test_promotion_failure_does_not_record_sources_as_successful(self):
+        with patch(
+            "service.server.promote_release",
+            side_effect=OSError("No space left on device"),
+        ):
+            status = self._run_refresh(
+                scholar="id1",
+                peer_review="12",
+                scenario={"authors": {"id1": {"citations": 12}}},
+            )
+
+        self.assertFalse(status["storage"]["has_data"])
+        self.assertEqual(status["service"]["status"], "failed")
+        self.assertEqual(status["sources"]["google_scholar"]["status"], "failed")
+        self.assertIsNone(status["sources"]["google_scholar"]["last_success_at"])
+        self.assertIn(
+            "No space left on device",
+            status["sources"]["google_scholar"]["last_error"],
+        )
+        self.assertEqual(status["sources"]["web_of_science"]["status"], "failed")
+        self.assertIsNone(status["sources"]["web_of_science"]["last_success_at"])
+        self.assertIn(
+            "No space left on device",
+            status["sources"]["web_of_science"]["last_error"],
+        )
+
+    def test_shutdown_after_staged_write_does_not_record_source_as_successful(self):
+        self.scenario_file.write_text(
+            json.dumps({"authors": {"id1": {"citations": 12}}}),
+            encoding="utf-8",
+        )
+        env = {
+            "STATE_DIR": str(self.state_dir),
+            "SCHOLAR": "id1",
+            "PEER_REVIEW": "12",
+            "REFRESH_ON_STARTUP": "false",
+            "TEST_WORKER_SCENARIO": str(self.scenario_file),
+        }
+        with patch.dict(os.environ, env, clear=True):
+            settings = Settings()
+            layout = ensure_state_layout(settings.state_dir, settings=settings)
+            runtime = ServiceRuntime(
+                settings=settings,
+                state_layout=layout,
+                worker_python_executable=sys.executable,
+                worker_script_path=str(self.worker_script),
+            )
+            original_run_worker = __import__(
+                "service.server", fromlist=["run_worker_subprocess"]
+            ).run_worker_subprocess
+
+            def run_and_request_shutdown(*args: Any, **kwargs: Any) -> Any:
+                completed = original_run_worker(*args, **kwargs)
+                runtime._shutdown_requested.set()
+                return completed
+
+            with patch(
+                "service.server.run_worker_subprocess",
+                side_effect=run_and_request_shutdown,
+            ):
+                runtime.refresh("manual")
+
+            status = safe_load_status(layout.status_file, settings=settings)
+
+        self.assertFalse(status["storage"]["has_data"])
+        self.assertEqual(status["service"]["status"], "stopping")
+        self.assertEqual(status["sources"]["google_scholar"]["status"], "failed")
+        self.assertIsNone(status["sources"]["google_scholar"]["last_success_at"])
+        self.assertEqual(status["sources"]["web_of_science"]["status"], "failed")
+        self.assertIsNone(status["sources"]["web_of_science"]["last_success_at"])
+
+    def test_worker_failure_with_seeded_release_does_not_record_success(self):
+        status1 = self._run_refresh(
+            scholar="id1",
+            scenario={"authors": {"id1": {"citations": 12}}},
+        )
+        run1_success_at = status1["sources"]["google_scholar"]["last_success_at"]
+
+        with patch(
+            "service.server.run_worker_subprocess",
+            side_effect=RuntimeError("worker crashed"),
+        ):
+            status2 = self._run_refresh(
+                scholar="id1",
+                scenario={"authors": {"id1": {"citations": 15}}},
+            )
+
+        self.assertTrue(status2["storage"]["has_data"])
+        self.assertEqual(status2["service"]["status"], "stale")
+        self.assertEqual(status2["sources"]["google_scholar"]["status"], "stale")
+        self.assertEqual(
+            status2["sources"]["google_scholar"]["last_success_at"],
+            run1_success_at,
+        )
+        self.assertIn(
+            "worker crashed",
+            status2["sources"]["google_scholar"]["last_error"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

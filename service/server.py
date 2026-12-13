@@ -526,7 +526,7 @@ class ServiceRuntime:
                 service_status,
             )
         except Exception as error:
-            citation_payload = self._load_staged_citation_payload(staged_run_dir)
+            failure_message = _worker_failure_message(error, completed)
             service_status = (
                 "stopping"
                 if isinstance(error, WorkerShutdownError)
@@ -537,14 +537,14 @@ class ServiceRuntime:
                 previous_status=previous_status,
                 attempted_at=attempted_at,
                 finished_at=_timestamp_now(),
-                citation_payload=citation_payload,
-                fallback_error=_worker_failure_message(error, completed),
+                citation_payload=None,
+                fallback_error=failure_message,
             )
             _LOGGER.warning(
                 "refresh failed: trigger=%s service_status=%s error=%s",
                 trigger_reason,
                 service_status,
-                _worker_failure_message(error, completed),
+                failure_message,
             )
         finally:
             self._clear_active_worker()
@@ -863,26 +863,6 @@ class ServiceRuntime:
         with self._active_worker_lock:
             self._active_worker_process = None
             self._active_worker_stop_event = None
-
-    def _load_staged_citation_payload(
-        self,
-        staged_run_dir: str,
-    ) -> Mapping[str, Any] | None:
-        citation_json_path = os.path.join(staged_run_dir, "dist", "citation.json")
-        try:
-            payload = _storage_module().load_json_file(citation_json_path)
-        except (
-            FileNotFoundError,
-            OSError,
-            TypeError,
-            ValueError,
-            json.JSONDecodeError,
-        ):
-            return None
-
-        if not isinstance(payload, Mapping):
-            return None
-        return payload
 
 
 class CitationServiceHTTPServer(ThreadingHTTPServer):
