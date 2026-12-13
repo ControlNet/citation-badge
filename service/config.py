@@ -11,7 +11,14 @@ DEFAULT_STATE_DIR = "/data"
 DEFAULT_CRON_SCHEDULE = "0 * * * *"
 DEFAULT_TIMEZONE = "UTC"
 DEFAULT_REFRESH_ON_STARTUP = True
-DEFAULT_WORKER_TIMEOUT_SECONDS = 180
+DEFAULT_PROFILE_TIMEOUT_SECONDS = 180
+DEFAULT_PROFILE_OVERHEAD_SECONDS = 30
+DEFAULT_WORKER_BASE_OVERHEAD_SECONDS = 60
+DEFAULT_WORKER_TIMEOUT_SECONDS = (
+    DEFAULT_PROFILE_TIMEOUT_SECONDS
+    + DEFAULT_PROFILE_OVERHEAD_SECONDS
+    + DEFAULT_WORKER_BASE_OVERHEAD_SECONDS
+)
 
 
 def _get_env_str(name: str, default: str) -> str:
@@ -60,6 +67,31 @@ def _get_env_optional_str(name: str) -> str:
     return value.strip()
 
 
+def parse_scholar_ids(raw: str) -> list[str]:
+    """Parse comma-separated Scholar IDs using the same rules as main.py."""
+
+    scholar_ids: list[str] = []
+    seen: set[str] = set()
+    for scholar_id in raw.split(","):
+        scholar_id = scholar_id.strip()
+        if not scholar_id or scholar_id in seen:
+            continue
+        scholar_ids.append(scholar_id)
+        seen.add(scholar_id)
+    return scholar_ids
+
+
+def default_worker_timeout_seconds(scholar: str) -> int:
+    """Compute a worker timeout budget that covers every configured profile."""
+
+    profile_count = max(1, len(parse_scholar_ids(scholar)))
+    return (
+        profile_count
+        * (DEFAULT_PROFILE_TIMEOUT_SECONDS + DEFAULT_PROFILE_OVERHEAD_SECONDS)
+        + DEFAULT_WORKER_BASE_OVERHEAD_SECONDS
+    )
+
+
 class Settings:
     """Env-backed runtime settings with frozen task-one defaults."""
 
@@ -77,8 +109,12 @@ class Settings:
         )
         self.worker_timeout_seconds = _get_env_int(
             "WORKER_TIMEOUT_SECONDS",
-            DEFAULT_WORKER_TIMEOUT_SECONDS,
+            default_worker_timeout_seconds(self.scholar),
         )
+
+    @property
+    def scholar_ids(self) -> list[str]:
+        return parse_scholar_ids(self.scholar)
 
     @property
     def peer_review_enabled(self) -> bool:

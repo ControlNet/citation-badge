@@ -11,6 +11,8 @@ import time
 import threading
 from typing import Any
 
+from .config import DEFAULT_PROFILE_TIMEOUT_SECONDS
+
 PYTHON_EXECUTABLE = "python"
 MAIN_SCRIPT_PATH = "/app/main.py"
 DIST_DIRNAME = "dist"
@@ -22,7 +24,7 @@ SUPPORTED_SOURCES = frozenset({GOOGLE_SCHOLAR_SOURCE, WEB_OF_SCIENCE_SOURCE})
 PROCESS_POLL_INTERVAL_SECONDS = 0.2
 SHUTDOWN_GRACE_SECONDS = 5
 POST_KILL_WAIT_SECONDS = 5
-PROFILE_TIMEOUT_SECONDS = 180
+PROFILE_TIMEOUT_SECONDS = DEFAULT_PROFILE_TIMEOUT_SECONDS
 
 ProcessStartedCallback = Callable[[subprocess.Popen[str]], None]
 
