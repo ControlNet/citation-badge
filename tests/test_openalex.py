@@ -398,85 +398,87 @@ class CacheTest(OpenAlexTestCase):
         self.assertEqual(self.read_record(second, "id2:q1")["openalex_id"], "https://openalex.org/W_SECOND")
         self.assertEqual(summary["reused"], 1)
 
-        # Year or author mismatch also invalidates a cached match.
-        year_changed = self.profile("id3", [pub("id3:p1", "First", year="2020")])
-        self.write_record(year_changed, "id3:p1", {**cached_first, "author_pub_id": "id3:p1"})
-        merge_cache_into_citation(year_changed)
-        merged_year = json.loads((year_changed / "citation.json").read_text(encoding="utf-8"))
-        self.assertIsNone(merged_year["google_scholar"]["publications"][0]["openalex"])
-
-        author_changed = self.profile(
-            "id4", [pub("id4:p1", "First", year="2026", authors="Someone Else")]
+    def test_matched_record_survives_openalex_title_and_year_changes_including_refresh(self):
+        scholar_title = (
+            "DifFUSER: Diffusion Model for Robust Multi-Sensor Fusion "
+            "in 3D Object Detection and BEV Segmentation"
         )
-        self.write_record(author_changed, "id4:p1", {**cached_first, "author_pub_id": "id4:p1"})
-        merge_cache_into_citation(author_changed)
-        merged_author = json.loads((author_changed / "citation.json").read_text(encoding="utf-8"))
-        self.assertIsNone(merged_author["google_scholar"]["publications"][0]["openalex"])
-
-    def test_stale_match_refresh_revalidates_and_falls_back_to_search(self):
-        profile_dir = self.profile(
-            "id1",
-            [
-                pub("id1:p1", "Second", authors="A Alpha, B Beta"),
-                pub("id1:p2", "Third", authors="A Alpha, B Beta"),
-            ],
+        openalex_title = (
+            "Diffusion Model for Robust Multi-sensor Fusion "
+            "in 3D Object Detection and BEV Segmentation"
         )
-        stale_time = (NOW - timedelta(days=31)).isoformat()
+        publication = pub("id1:p1", scholar_title, year="2022", authors="A Alpha, B Beta")
+        profile_dir = self.profile("id1", [publication])
+        record = {
+            "status": "matched",
+            "author_pub_id": "id1:p1",
+            "scholar_title": scholar_title,
+            "title": openalex_title,
+            "publication_year": 2024,
+            "publication_date": "2024-06-01",
+            "authors": ["Alice Alpha", "Bob Beta"],
+            "openalex_id": "https://openalex.org/W_DIFFUSER",
+            "doi": "https://doi.org/10.1/W_DIFFUSER",
+            "venue": "Example Journal",
+            "type": "article",
+            "fetched_at": (NOW - timedelta(days=5)).isoformat(),
+        }
+        self.write_record(profile_dir, "id1:p1", record)
+
+        # Fresh record with unchanged scholar_title is merged, carried over, and
+        # skipped by enrichment even when OpenAlex title and year differ.
+        merge_cache_into_citation(profile_dir)
+        merged = json.loads((profile_dir / "citation.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            merged["google_scholar"]["publications"][0]["openalex"]["doi"],
+            "https://doi.org/10.1/W_DIFFUSER",
+        )
+
+        staged_dir = self.temp_dir / "staged_diffuser"
+        staged_dir.mkdir()
+        (staged_dir / "citation.json").write_text(
+            json.dumps({"google_scholar": {"publications": [publication]}}),
+            encoding="utf-8",
+        )
+        carry_over_cache(profile_dir, staged_dir)
+        self.assertTrue((staged_dir / "openalex" / "id1_p1.json").exists())
+
+        self.write_record(profile_dir, "id1:p1", record)
+        http = FakeHttp([])
+        summary = self.enrich([profile_dir], http)
+        self.assertEqual(http.calls, [])
+        self.assertEqual(summary["status"], "complete")
+        self.assertEqual(
+            self.read_record(profile_dir, "id1:p1")["doi"],
+            "https://doi.org/10.1/W_DIFFUSER",
+        )
+
+        # Periodic 30-day refresh accepts the renamed/re-dated work for the same ID
+        # without falling back to a title search.
         self.write_record(
             profile_dir,
             "id1:p1",
-            {
-                "status": "matched",
-                "author_pub_id": "id1:p1",
-                "scholar_title": "Second",
-                "title": "Second",
-                "publication_year": 2026,
-                "authors": ["Alice Alpha", "Bob Beta"],
-                "openalex_id": "https://openalex.org/W_OLD",
-                "fetched_at": stale_time,
-            },
+            {**record, "fetched_at": (NOW - timedelta(days=31)).isoformat()},
         )
-        self.write_record(
-            profile_dir,
-            "id1:p2",
-            {
-                "status": "matched",
-                "author_pub_id": "id1:p2",
-                "scholar_title": "Third",
-                "title": "Third",
-                "publication_year": 2026,
-                "authors": ["Alice Alpha", "Bob Beta"],
-                "openalex_id": "https://openalex.org/W_GONE",
-                "fetched_at": stale_time,
-            },
+        refreshed_work = work(
+            openalex_title,
+            year=2024,
+            authors=("Alice Alpha", "Bob Beta"),
+            work_id="W_DIFFUSER",
         )
-        authors = ("Alice Alpha", "Bob Beta")
-        http = FakeHttp([
-            FakeResponse(payload=work("First", authors=authors, work_id="W_OLD")),
-            search_hit(work("Second", authors=authors, work_id="W_SECOND")),
-            FakeResponse(payload=work("Unrelated", authors=authors, work_id="W_GONE")),
-            search_hit(),
-        ])
-
-        summary = self.enrich([profile_dir], http)
+        refresh_http = FakeHttp([FakeResponse(payload=refreshed_work)])
+        refresh_summary = self.enrich([profile_dir], refresh_http)
 
         self.assertEqual(
-            [url for url, _ in http.calls],
-            [
-                "https://api.openalex.org/works/W_OLD",
-                "https://api.openalex.org/works",
-                "https://api.openalex.org/works/W_GONE",
-                "https://api.openalex.org/works",
-            ],
+            [url for url, _ in refresh_http.calls],
+            ["https://api.openalex.org/works/W_DIFFUSER"],
         )
-        p1 = self.read_record(profile_dir, "id1:p1")
-        self.assertEqual(p1["status"], "matched")
-        self.assertEqual(p1["openalex_id"], "https://openalex.org/W_SECOND")
-        self.assertEqual(p1["title"], "Second")
-        p2 = self.read_record(profile_dir, "id1:p2")
-        self.assertEqual(p2["status"], "not_found")
-        self.assertEqual(summary["matched"], 1)
-        self.assertEqual(summary["not_found"], 1)
+        refreshed = self.read_record(profile_dir, "id1:p1")
+        self.assertEqual(refreshed["status"], "matched")
+        self.assertEqual(refreshed["doi"], "https://doi.org/10.1/W_DIFFUSER")
+        self.assertEqual(refreshed["title"], openalex_title)
+        self.assertEqual(refreshed["fetched_at"], NOW.isoformat())
+        self.assertEqual(refresh_summary["matched"], 1)
 
 
 class MergeTest(OpenAlexTestCase):

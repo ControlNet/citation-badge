@@ -346,12 +346,6 @@ def _round_robin(queues: list[list[WorkItem]]) -> list[WorkItem]:
 
 
 def _can_reuse_match(record: JsonDict, publication: JsonDict) -> bool:
-    pub_title = normalize_title(publication.get("title", ""))
-    for field in ("title", "scholar_title"):
-        rec_title = record.get(field)
-        if rec_title is not None:
-            if not isinstance(rec_title, str) or normalize_title(rec_title) != pub_title:
-                return False
     pub_year = _parse_year(publication.get("year"))
     rec_year = _parse_year(record.get("publication_year"))
     if pub_year is not None and rec_year is not None:
@@ -369,12 +363,21 @@ def _can_reuse_match(record: JsonDict, publication: JsonDict) -> bool:
     return True
 
 
+def _matches_cached_scholar_title(record: JsonDict, publication: JsonDict) -> bool:
+    scholar_title = record.get("scholar_title")
+    if scholar_title is None:
+        return True
+    return isinstance(scholar_title, str) and normalize_title(
+        scholar_title
+    ) == normalize_title(publication.get("title", ""))
+
+
 def _load_valid_record(path: Path, publication: JsonDict) -> JsonDict | None:
     record = _load_record(path)
     if (
         record is not None
         and record["status"] == "matched"
-        and not _can_reuse_match(record, publication)
+        and not _matches_cached_scholar_title(record, publication)
     ):
         return None
     return record
@@ -405,7 +408,7 @@ def enrich_profiles(
             if (
                 record is not None
                 and record["status"] == "matched"
-                and not _can_reuse_match(record, publication)
+                and not _matches_cached_scholar_title(record, publication)
             ):
                 path.unlink()
                 record = None
@@ -451,9 +454,7 @@ def enrich_profiles(
             elif priority == PRIORITY_REFRESH_MATCHED and record and record.get("openalex_id"):
                 work = client.get_work(record["openalex_id"])
                 if work is not None:
-                    matched = match_work([work], publication)
-                    if matched is not None:
-                        new_record = _matched_record(publication, matched, now)
+                    new_record = _matched_record(publication, work, now)
             if new_record is None:
                 work = match_work(client.search_title(publication.get("title", "")), publication)
                 if work is None:
