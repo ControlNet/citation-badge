@@ -360,6 +360,124 @@ class CacheTest(OpenAlexTestCase):
             sorted(p.name for p in (staged_dir / "openalex").iterdir()), ["id1_kept.json"]
         )
 
+    def test_changed_publication_invalidates_cached_match_and_blocks_sharing(self):
+        first = self.profile("id1", [pub("id1:p1", "First")])
+        self.enrich([first], FakeHttp([search_hit(work("First", work_id="W_FIRST"))]))
+        self.enrich([first], FakeHttp([]))
+        cached_first = self.read_record(first, "id1:p1")
+        self.assertEqual(cached_first["openalex_id"], "https://openalex.org/W_FIRST")
+
+        # Scholar changes the publication title while keeping author_pub_id.
+        self.profile("id1", [pub("id1:p1", "Second")])
+        second = self.profile("id2", [pub("id2:q1", "Second")])
+
+        # Merging before a fresh lookup must not attach the old work's DOI.
+        merge_cache_into_citation(first)
+        merged = json.loads((first / "citation.json").read_text(encoding="utf-8"))
+        self.assertIsNone(merged["google_scholar"]["publications"][0]["openalex"])
+
+        # Carrying over into a staged profile with the new title must drop the stale cache.
+        staged_dir = self.temp_dir / "staged_changed"
+        staged_dir.mkdir()
+        (staged_dir / "citation.json").write_text(
+            json.dumps({"google_scholar": {"publications": [pub("id1:p1", "Second")]}}),
+            encoding="utf-8",
+        )
+        carry_over_cache(first, staged_dir)
+        self.assertFalse((staged_dir / "openalex" / "id1_p1.json").exists())
+
+        # Restoring the stale record and enriching must re-search instead of keeping or
+        # sharing W_FIRST with id2.
+        self.write_record(first, "id1:p1", cached_first)
+        http = FakeHttp([search_hit(work("Second", work_id="W_SECOND"))])
+        summary = self.enrich([first, second], http)
+
+        self.assertEqual(len(http.calls), 1)
+        self.assertEqual(http.calls[0][1]["filter"], "title.search:second")
+        self.assertEqual(self.read_record(first, "id1:p1")["openalex_id"], "https://openalex.org/W_SECOND")
+        self.assertEqual(self.read_record(second, "id2:q1")["openalex_id"], "https://openalex.org/W_SECOND")
+        self.assertEqual(summary["reused"], 1)
+
+        # Year or author mismatch also invalidates a cached match.
+        year_changed = self.profile("id3", [pub("id3:p1", "First", year="2020")])
+        self.write_record(year_changed, "id3:p1", {**cached_first, "author_pub_id": "id3:p1"})
+        merge_cache_into_citation(year_changed)
+        merged_year = json.loads((year_changed / "citation.json").read_text(encoding="utf-8"))
+        self.assertIsNone(merged_year["google_scholar"]["publications"][0]["openalex"])
+
+        author_changed = self.profile(
+            "id4", [pub("id4:p1", "First", year="2026", authors="Someone Else")]
+        )
+        self.write_record(author_changed, "id4:p1", {**cached_first, "author_pub_id": "id4:p1"})
+        merge_cache_into_citation(author_changed)
+        merged_author = json.loads((author_changed / "citation.json").read_text(encoding="utf-8"))
+        self.assertIsNone(merged_author["google_scholar"]["publications"][0]["openalex"])
+
+    def test_stale_match_refresh_revalidates_and_falls_back_to_search(self):
+        profile_dir = self.profile(
+            "id1",
+            [
+                pub("id1:p1", "Second", authors="A Alpha, B Beta"),
+                pub("id1:p2", "Third", authors="A Alpha, B Beta"),
+            ],
+        )
+        stale_time = (NOW - timedelta(days=31)).isoformat()
+        self.write_record(
+            profile_dir,
+            "id1:p1",
+            {
+                "status": "matched",
+                "author_pub_id": "id1:p1",
+                "scholar_title": "Second",
+                "title": "Second",
+                "publication_year": 2026,
+                "authors": ["Alice Alpha", "Bob Beta"],
+                "openalex_id": "https://openalex.org/W_OLD",
+                "fetched_at": stale_time,
+            },
+        )
+        self.write_record(
+            profile_dir,
+            "id1:p2",
+            {
+                "status": "matched",
+                "author_pub_id": "id1:p2",
+                "scholar_title": "Third",
+                "title": "Third",
+                "publication_year": 2026,
+                "authors": ["Alice Alpha", "Bob Beta"],
+                "openalex_id": "https://openalex.org/W_GONE",
+                "fetched_at": stale_time,
+            },
+        )
+        authors = ("Alice Alpha", "Bob Beta")
+        http = FakeHttp([
+            FakeResponse(payload=work("First", authors=authors, work_id="W_OLD")),
+            search_hit(work("Second", authors=authors, work_id="W_SECOND")),
+            FakeResponse(payload=work("Unrelated", authors=authors, work_id="W_GONE")),
+            search_hit(),
+        ])
+
+        summary = self.enrich([profile_dir], http)
+
+        self.assertEqual(
+            [url for url, _ in http.calls],
+            [
+                "https://api.openalex.org/works/W_OLD",
+                "https://api.openalex.org/works",
+                "https://api.openalex.org/works/W_GONE",
+                "https://api.openalex.org/works",
+            ],
+        )
+        p1 = self.read_record(profile_dir, "id1:p1")
+        self.assertEqual(p1["status"], "matched")
+        self.assertEqual(p1["openalex_id"], "https://openalex.org/W_SECOND")
+        self.assertEqual(p1["title"], "Second")
+        p2 = self.read_record(profile_dir, "id1:p2")
+        self.assertEqual(p2["status"], "not_found")
+        self.assertEqual(summary["matched"], 1)
+        self.assertEqual(summary["not_found"], 1)
+
 
 class MergeTest(OpenAlexTestCase):
     def test_merge_adds_openalex_summary_or_null_per_publication(self):

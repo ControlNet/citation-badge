@@ -295,12 +295,13 @@ def carry_over_cache(old_profile_dir: Path, staged_profile_dir: Path) -> None:
     if not old_cache_dir.is_dir():
         return
     wanted = {
-        record_filename(pub["author_pub_id"])
+        record_filename(pub["author_pub_id"]): pub
         for pub in _profile_publications(staged_profile_dir)
     }
     staged_cache_dir = staged_profile_dir / OPENALEX_DIRNAME
     for path in old_cache_dir.glob("*.json"):
-        if path.name in wanted:
+        publication = wanted.get(path.name)
+        if publication is not None and _load_valid_record(path, publication) is not None:
             staged_cache_dir.mkdir(parents=True, exist_ok=True)
             os.replace(path, staged_cache_dir / path.name)
 
@@ -328,7 +329,11 @@ def merge_cache_into_citation(profile_dir: Path) -> None:
     cache_dir = profile_dir / OPENALEX_DIRNAME
     for publication in citation.get("google_scholar", {}).get("publications", []):
         pub_id = publication.get("author_pub_id")
-        record = _load_record(cache_dir / record_filename(pub_id)) if pub_id else None
+        record = (
+            _load_valid_record(cache_dir / record_filename(pub_id), publication)
+            if pub_id
+            else None
+        )
         publication["openalex"] = _citation_summary(record)
     _write_record(citation_path, citation)
 
@@ -341,6 +346,12 @@ def _round_robin(queues: list[list[WorkItem]]) -> list[WorkItem]:
 
 
 def _can_reuse_match(record: JsonDict, publication: JsonDict) -> bool:
+    pub_title = normalize_title(publication.get("title", ""))
+    for field in ("title", "scholar_title"):
+        rec_title = record.get(field)
+        if rec_title is not None:
+            if not isinstance(rec_title, str) or normalize_title(rec_title) != pub_title:
+                return False
     pub_year = _parse_year(publication.get("year"))
     rec_year = _parse_year(record.get("publication_year"))
     if pub_year is not None and rec_year is not None:
@@ -356,6 +367,17 @@ def _can_reuse_match(record: JsonDict, publication: JsonDict) -> bool:
         if not pub_surnames & rec_surnames:
             return False
     return True
+
+
+def _load_valid_record(path: Path, publication: JsonDict) -> JsonDict | None:
+    record = _load_record(path)
+    if (
+        record is not None
+        and record["status"] == "matched"
+        and not _can_reuse_match(record, publication)
+    ):
+        return None
+    return record
 
 
 def enrich_profiles(
@@ -380,6 +402,13 @@ def enrich_profiles(
         for publication in _profile_publications(profile_dir):
             path = cache_dir / record_filename(publication["author_pub_id"])
             record = _load_record(path)
+            if (
+                record is not None
+                and record["status"] == "matched"
+                and not _can_reuse_match(record, publication)
+            ):
+                path.unlink()
+                record = None
             priority = _due_priority(record, now)
             if priority is None:
                 if record is not None and record["status"] == "matched":
@@ -422,7 +451,9 @@ def enrich_profiles(
             elif priority == PRIORITY_REFRESH_MATCHED and record and record.get("openalex_id"):
                 work = client.get_work(record["openalex_id"])
                 if work is not None:
-                    new_record = _matched_record(publication, work, now)
+                    matched = match_work([work], publication)
+                    if matched is not None:
+                        new_record = _matched_record(publication, matched, now)
             if new_record is None:
                 work = match_work(client.search_title(publication.get("title", "")), publication)
                 if work is None:
