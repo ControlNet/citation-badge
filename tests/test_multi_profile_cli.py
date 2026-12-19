@@ -318,23 +318,38 @@ class MultiProfileCliTest(unittest.TestCase):
         self.assertEqual((temp_dir / "citation_updated.flag").read_text(), "false")
 
     def test_peer_review_only_same_artifact_does_not_set_update_flag(self):
-        temp_dir = Path(tempfile.mkdtemp(prefix="citation-badge-test-"))
-        self.temp_dir = temp_dir
-        dist = temp_dir / "dist"
-        dist.mkdir()
-        (dist / "review.svg").write_bytes(
-            b"badge:https://img.shields.io/badge/peer reviews-7-_.svg?color=8A2BE2&style=flat-square"
+        self.temp_dir, _ = self.run_main(
+            "id1",
+            {"id1": self.author("id1", 12)},
+            peer_review=7,
         )
+        dist = self.temp_dir / "dist"
+        before = {
+            path.relative_to(dist): path.read_bytes()
+            for path in dist.rglob("*")
+            if path.is_file()
+        }
 
+        badge_requests = []
         _, _ = self.run_main(
             "id1",
             {"id1": RuntimeError("scholar timeout")},
             peer_review=7,
-            workdir=temp_dir,
+            workdir=self.temp_dir,
+            badge_requests=badge_requests,
         )
 
-        self.assertFalse((dist / "citation.json").exists())
-        self.assertEqual((temp_dir / "citation_updated.flag").read_text(), "false")
+        self.assertEqual(len(badge_requests), 1)
+        self.assertIn("peer reviews-7-", badge_requests[0][0])
+        summary = (self.temp_dir / "summary.md").read_text(encoding="utf-8")
+        self.assertIn("| Peer review     | ✅ Success|", summary)
+        after = {
+            path.relative_to(dist): path.read_bytes()
+            for path in dist.rglob("*")
+            if path.is_file()
+        }
+        self.assertEqual(after, before)
+        self.assertEqual((self.temp_dir / "citation_updated.flag").read_text(), "false")
 
     def test_success_without_peer_review_keeps_root_and_first_profile_review_consistent(self):
         temp_dir = Path(tempfile.mkdtemp(prefix="citation-badge-test-"))
