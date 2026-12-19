@@ -1136,7 +1136,7 @@ class CitationServiceRequestHandler(BaseHTTPRequestHandler):
         for _ in range(3):
             release_dir = current_release_path(state_dir)
             if release_dir is None:
-                return False, None
+                continue
 
             artifact_path = self._resolve_release_artifact_path(
                 release_dir, relative_parts

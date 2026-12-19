@@ -341,6 +341,65 @@ class ServiceRoutesTest(unittest.TestCase):
             30,
         )
 
+    def test_request_racing_with_promotion_during_release_resolution_retries(self):
+        staged1 = self._stage_simple_release("resolve-1", citations=10)
+        staged2 = self._stage_simple_release("resolve-2", citations=20)
+        staged3 = self._stage_simple_release("resolve-3", citations=30)
+        promote_release(str(self.state_dir), str(staged1))
+        port = self._start_server(scholar="id1")
+
+        real_isdir = os.path.isdir
+        promoted_for_json = False
+
+        def promote_between_realpath_and_isdir_for_json(path: Any) -> bool:
+            nonlocal promoted_for_json
+            if (
+                not promoted_for_json
+                and isinstance(path, str)
+                and os.path.basename(path) == "resolve-1"
+            ):
+                promoted_for_json = True
+                promote_release(str(self.state_dir), str(staged2))
+            return real_isdir(path)
+
+        with patch(
+            "service.promote.os.path.isdir",
+            side_effect=promote_between_realpath_and_isdir_for_json,
+        ):
+            status, headers, body = self._request(port, "GET", "/citation.json")
+
+        self.assertTrue(promoted_for_json)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "application/json; charset=utf-8")
+        self.assertEqual(
+            json.loads(body.decode("utf-8"))["google_scholar"]["total_citations"],
+            20,
+        )
+
+        promoted_for_svg = False
+
+        def promote_between_realpath_and_isdir_for_svg(path: Any) -> bool:
+            nonlocal promoted_for_svg
+            if (
+                not promoted_for_svg
+                and isinstance(path, str)
+                and os.path.basename(path) == "resolve-2"
+            ):
+                promoted_for_svg = True
+                promote_release(str(self.state_dir), str(staged3))
+            return real_isdir(path)
+
+        with patch(
+            "service.promote.os.path.isdir",
+            side_effect=promote_between_realpath_and_isdir_for_svg,
+        ):
+            status, headers, body = self._request(port, "GET", "/all.svg")
+
+        self.assertTrue(promoted_for_svg)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "image/svg+xml")
+        self.assertEqual(body, b"<svg>v30</svg>")
+
 
 if __name__ == "__main__":
     unittest.main()
