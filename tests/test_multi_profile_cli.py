@@ -808,6 +808,64 @@ class MultiProfileCliTest(unittest.TestCase):
         self.assertTrue((dist / "id2_paper.svg").exists())
         self.assertFalse((dist / "id1_paper.svg").exists())
 
+    def test_blocked_first_profile_with_openalex_still_updates_matching_root_json(self):
+        self.temp_dir, _ = self.run_main(
+            "id1,id2",
+            {"id1": self.author("id1", 12), "id2": self.author("id2", 24)},
+            extra_args=("--openalex",),
+            openalex_requests=[],
+        )
+        dist = self.temp_dir / "dist"
+        old_root_all_svg = (dist / "all.svg").read_bytes()
+        initial_root = json.loads((dist / "citation.json").read_text(encoding="utf-8"))
+        self.assertIsNone(initial_root["google_scholar"]["publications"][0]["openalex"])
+
+        # Add a fresh OpenAlex cache entry between runs, then fail id1 on Scholar.
+        cache_dir = dist / "id1" / "openalex"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (cache_dir / "id1_paper.json").write_text(
+            json.dumps(
+                {
+                    "status": "matched",
+                    "author_pub_id": "id1:paper",
+                    "scholar_title": "Paper id1",
+                    "fetched_at": datetime.now(timezone.utc).isoformat(),
+                    "openalex_id": "https://openalex.org/W1",
+                    "doi": "https://doi.org/10.1/W1",
+                    "title": "Paper id1",
+                    "publication_date": "2026-03-01",
+                    "publication_year": 2026,
+                    "authors": ["A Author"],
+                    "venue": "Example Journal",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        self.run_main(
+            "id1,id2",
+            {"id1": RuntimeError("scholar timeout"), "id2": self.author("id2", 24)},
+            workdir=self.temp_dir,
+            extra_args=("--openalex",),
+            openalex_requests=[],
+        )
+
+        root_data = json.loads((dist / "citation.json").read_text(encoding="utf-8"))
+        id1_data = json.loads((dist / "id1" / "citation.json").read_text(encoding="utf-8"))
+        self.assertEqual(root_data, id1_data)
+        self.assertEqual(
+            root_data["google_scholar"]["publications"][0]["openalex"],
+            {
+                "id": "https://openalex.org/W1",
+                "doi": "https://doi.org/10.1/W1",
+                "publication_date": "2026-03-01",
+                "authors": ["A Author"],
+                "venue": "Example Journal",
+            },
+        )
+        self.assertEqual((dist / "all.svg").read_bytes(), old_root_all_svg)
+        self.assertEqual((self.temp_dir / "citation_updated.flag").read_text(), "true")
+
     def test_non_svg_badge_response_preserves_existing_badge(self):
         self.temp_dir, _ = self.run_main(
             "id1",

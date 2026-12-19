@@ -632,12 +632,30 @@ def main() -> None:
             (first_profile_dir / "review.svg").write_bytes(previous_profile_review[first_id])
         _write_json(first_profile_dir / "citation.json", first_profile_data)
 
+    root_citation_path = DIST_DIR / "citation.json"
+    first_citation_path = first_profile_dir / "citation.json"
+    root_matches_first_profile = False
+    if (
+        not should_refresh_root
+        and first_profile_has_data
+        and root_citation_path.is_file()
+        and first_citation_path.is_file()
+    ):
+        root_citation_data = _load_json(root_citation_path)
+        root_matches_first_profile = (
+            bool(root_citation_data)
+            and root_citation_data == _load_json(first_citation_path)
+        )
+
     openalex_status = _enrich_with_openalex(scholar_ids) if args.openalex else None
 
     if should_refresh_root:
         _mirror_first_profile_to_root(first_profile_dir)
         print("Citation metadata mirrored from first profile", flush=True)
-    elif not (DIST_DIR / "citation.json").exists():
+    elif args.openalex and root_matches_first_profile:
+        shutil.copy2(first_citation_path, root_citation_path)
+        print("Citation metadata mirrored from first profile after OpenAlex enrichment", flush=True)
+    elif not root_citation_path.exists():
         print(
             "No successful root Google Scholar data and no previous citation.json - "
             "skipping citation.json",
