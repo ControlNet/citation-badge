@@ -200,7 +200,7 @@ jobs:
       # fresh runner. The new run waits in the build-dist concurrency group
       # until this one has finished.
       - name: Retry on a fresh runner
-        if: steps.generate.outputs.blocked == 'true'
+        if: ${{ !cancelled() && steps.generate.outcome == 'success' && steps.generate.outputs.blocked == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           ATTEMPT: ${{ inputs.attempt || 1 }}
