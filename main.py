@@ -116,6 +116,8 @@ def _write_badge(path: Path, label: str, value: str, color: str) -> None:
     finally:
         _badge_seconds_spent += time.monotonic() - started
     response.raise_for_status()
+    if not response.content.lstrip().startswith(b"<svg"):
+        raise ValueError("badge response is not an SVG")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(response.content)
 

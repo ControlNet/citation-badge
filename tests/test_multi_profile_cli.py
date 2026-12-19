@@ -79,7 +79,7 @@ class MultiProfileCliTest(unittest.TestCase):
             def __init__(self, url, *, status_code=200, content=None):
                 self.status_code = status_code
                 self.content = (
-                    f"badge:{url}".encode("utf-8") if content is None else content
+                    f"<svg>{url}</svg>".encode("utf-8") if content is None else content
                 )
 
             def raise_for_status(self):
@@ -792,6 +792,51 @@ class MultiProfileCliTest(unittest.TestCase):
         self.assertIn(b"citations-26-", (dist / "all.svg").read_bytes())
         self.assertTrue((dist / "id2_paper.svg").exists())
         self.assertFalse((dist / "id1_paper.svg").exists())
+
+    def test_non_svg_badge_response_preserves_existing_badge(self):
+        self.temp_dir, _ = self.run_main(
+            "id1",
+            {"id1": self.author("id1", 12)},
+            peer_review=7,
+        )
+        dist = self.temp_dir / "dist"
+        old_all_svg = (dist / "id1" / "all.svg").read_bytes()
+        old_review_svg = (dist / "id1" / "review.svg").read_bytes()
+
+        def mixed_badges(url, response_cls):
+            if "citations-14-" in url:
+                return response_cls(url, status_code=200, content=b"<html>Maintenance</html>")
+            if "citations-7-" in url:
+                return response_cls(url, status_code=200, content=b"  \n<svg>paper-7</svg>")
+            if "peer reviews-8-" in url:
+                return response_cls(url, status_code=200, content=b"   \n")
+            return None
+
+        _, output = self.run_main(
+            "id1",
+            {"id1": self.author("id1", 14)},
+            peer_review=8,
+            workdir=self.temp_dir,
+            badge_handler=mixed_badges,
+        )
+
+        self.assertEqual((dist / "id1" / "all.svg").read_bytes(), old_all_svg)
+        self.assertEqual((dist / "all.svg").read_bytes(), old_all_svg)
+        self.assertEqual(
+            (dist / "id1" / "id1_paper.svg").read_bytes(), b"  \n<svg>paper-7</svg>"
+        )
+        self.assertEqual(
+            (dist / "id1_paper.svg").read_bytes(), b"  \n<svg>paper-7</svg>"
+        )
+        self.assertEqual((dist / "id1" / "review.svg").read_bytes(), old_review_svg)
+        self.assertEqual((dist / "review.svg").read_bytes(), old_review_svg)
+        root_data = json.loads((dist / "citation.json").read_text(encoding="utf-8"))
+        self.assertEqual(root_data["google_scholar"]["total_citations"], 14)
+        self.assertEqual(root_data["web_of_science"]["peer_reviews"], 7)
+        self.assertIn("Failed to generate badge all.svg for id1", output)
+        summary = (self.temp_dir / "summary.md").read_text(encoding="utf-8")
+        self.assertIn("1 badge download(s) failed", summary)
+        self.assertIn("| Peer review     | ❌ Failed|", summary)
 
 
 if __name__ == "__main__":
