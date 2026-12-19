@@ -123,8 +123,7 @@ class MultiProfileCliTest(unittest.TestCase):
         os.chdir(temp_dir)
         sys.argv = [
             str(MAIN_PATH),
-            "--scholar",
-            scholar_arg,
+            f"--scholar={scholar_arg}",
             "--timeout",
             str(timeout),
             "--gen_summary",
@@ -695,6 +694,58 @@ class MultiProfileCliTest(unittest.TestCase):
         self.assertIn("1 errors", summary)
         self.assertIn("1 pending", summary)
         self.assertIn("HTTP 401 for /works", summary)
+
+    def test_invalid_scholar_id_rejected_before_filesystem_changes(self):
+        import main
+
+        self.assertEqual(
+            main.parse_scholar_ids(" -rpiDIoAAAAJ, _abc123,, -rpiDIoAAAAJ, WLN3QrAAAAAJ "),
+            ["-rpiDIoAAAAJ", "_abc123", "WLN3QrAAAAAJ"],
+        )
+        for invalid in ("/abs/path", "../escape", ".", "..", "id1/sub", "id 1", "id1,../bad"):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    main.parse_scholar_ids(invalid)
+
+        root = Path(tempfile.mkdtemp(prefix="citation-badge-test-"))
+        self.temp_dir = root
+        outside = root / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("safe", encoding="utf-8")
+
+        workdir = root / "work"
+        staging_marker = workdir / "dist" / ".staging" / "keep.txt"
+        staging_marker.parent.mkdir(parents=True)
+        staging_marker.write_text("existing-staging", encoding="utf-8")
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                self.run_main(
+                    f"id1,{outside}",
+                    {"id1": self.author("id1", 12), str(outside): RuntimeError("boom")},
+                    workdir=workdir,
+                )
+
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn(str(outside), stderr.getvalue())
+        self.assertTrue((outside / "keep.txt").exists())
+        self.assertTrue(staging_marker.exists())
+        self.assertFalse((workdir / "dist" / "id1").exists())
+
+        fresh_workdir = root / "fresh"
+        fresh_workdir.mkdir()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                self.run_main(
+                    "../bad",
+                    {"../bad": RuntimeError("boom")},
+                    workdir=fresh_workdir,
+                )
+
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertFalse((fresh_workdir / "dist").exists())
 
 
 if __name__ == "__main__":

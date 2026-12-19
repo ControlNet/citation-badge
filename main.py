@@ -4,6 +4,7 @@ import hashlib
 import json
 import multiprocessing
 import os
+import re
 import shutil
 import time
 import traceback
@@ -33,6 +34,7 @@ BADGE_TIMEOUT_SECONDS = 30
 # in about 0.1 s; once a slow shields.io has used the budget up, the remaining
 # badges keep their previously published file.
 BADGE_BUDGET_SECONDS = 300
+SCHOLAR_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 _badge_seconds_spent = 0.0
 
 
@@ -69,7 +71,11 @@ def parse_scholar_ids(raw: str) -> list[str]:
     seen = set()
     for scholar_id in raw.split(","):
         scholar_id = scholar_id.strip()
-        if not scholar_id or scholar_id in seen:
+        if not scholar_id:
+            continue
+        if not SCHOLAR_ID_PATTERN.fullmatch(scholar_id):
+            raise ValueError(f"Invalid Google Scholar ID: {scholar_id!r}")
+        if scholar_id in seen:
             continue
         scholar_ids.append(scholar_id)
         seen.add(scholar_id)
@@ -521,7 +527,10 @@ def main() -> None:
     if args.timeout <= 0:
         parser.error("--timeout must be a positive number of seconds")
 
-    scholar_ids = parse_scholar_ids(args.scholar)
+    try:
+        scholar_ids = parse_scholar_ids(args.scholar)
+    except ValueError as e:
+        parser.error(str(e))
     if not scholar_ids:
         parser.error("--scholar must include at least one non-empty Google Scholar ID")
 
