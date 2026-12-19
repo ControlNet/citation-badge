@@ -747,6 +747,52 @@ class MultiProfileCliTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 2)
         self.assertFalse((fresh_workdir / "dist").exists())
 
+    def test_reordered_first_profile_failure_with_openalex_keeps_root_consistent(self):
+        self.temp_dir, _ = self.run_main(
+            "id1,id2",
+            {"id1": self.author("id1", 12), "id2": self.author("id2", 24)},
+        )
+        dist = self.temp_dir / "dist"
+        old_root_json = json.loads((dist / "citation.json").read_text(encoding="utf-8"))
+        old_root_all_svg = (dist / "all.svg").read_bytes()
+
+        openalex_requests = []
+        self.run_main(
+            "id2,id1",
+            {"id2": RuntimeError("scholar timeout"), "id1": self.author("id1", 14)},
+            workdir=self.temp_dir,
+            extra_args=("--openalex",),
+            openalex_requests=openalex_requests,
+        )
+
+        # id2 failed so the existing root (from id1) must stay consistent across
+        # both citation.json and the SVG files even after OpenAlex enrichment.
+        self.assertEqual(
+            json.loads((dist / "citation.json").read_text(encoding="utf-8")),
+            old_root_json,
+        )
+        self.assertEqual((dist / "all.svg").read_bytes(), old_root_all_svg)
+        self.assertTrue((dist / "id1_paper.svg").exists())
+        self.assertFalse((dist / "id2_paper.svg").exists())
+
+        # Once id2 succeeds as first profile, root JSON (with OpenAlex) and SVGs
+        # both move together to id2.
+        self.run_main(
+            "id2,id1",
+            {"id2": self.author("id2", 26), "id1": self.author("id1", 14)},
+            workdir=self.temp_dir,
+            extra_args=("--openalex",),
+            openalex_requests=[],
+        )
+        root_data = json.loads((dist / "citation.json").read_text(encoding="utf-8"))
+        id2_data = json.loads((dist / "id2" / "citation.json").read_text(encoding="utf-8"))
+        self.assertEqual(root_data, id2_data)
+        self.assertEqual(root_data["google_scholar"]["total_citations"], 26)
+        self.assertIn("openalex", root_data["google_scholar"]["publications"][0])
+        self.assertIn(b"citations-26-", (dist / "all.svg").read_bytes())
+        self.assertTrue((dist / "id2_paper.svg").exists())
+        self.assertFalse((dist / "id1_paper.svg").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

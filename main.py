@@ -347,6 +347,7 @@ def _mirror_first_profile_to_root(profile_dir: Path) -> None:
 
     for svg_path in profile_dir.glob("*.svg"):
         shutil.copy2(svg_path, DIST_DIR / svg_path.name)
+    shutil.copy2(profile_dir / "citation.json", DIST_DIR / "citation.json")
 
 
 def _profile_peer_review_metadata(
@@ -419,9 +420,6 @@ def _enrich_with_openalex(scholar_ids: list[str]) -> dict:
     # Merge whatever is cached, even after a partial or failed enrichment.
     for profile_dir in profile_dirs:
         merge_cache_into_citation(profile_dir)
-    first_profile_dir = DIST_DIR / scholar_ids[0]
-    if first_profile_dir in profile_dirs:
-        shutil.copy2(first_profile_dir / "citation.json", DIST_DIR / "citation.json")
     return summary
 
 
@@ -622,8 +620,11 @@ def main() -> None:
         ):
             (first_profile_dir / "review.svg").write_bytes(previous_profile_review[first_id])
         _write_json(first_profile_dir / "citation.json", first_profile_data)
+
+    openalex_status = _enrich_with_openalex(scholar_ids) if args.openalex else None
+
+    if should_refresh_root:
         _mirror_first_profile_to_root(first_profile_dir)
-        shutil.copy2(first_profile_dir / "citation.json", DIST_DIR / "citation.json")
         print("Citation metadata mirrored from first profile", flush=True)
     elif not (DIST_DIR / "citation.json").exists():
         print(
@@ -633,8 +634,6 @@ def main() -> None:
         )
     else:
         print("No root citation metadata update - preserving existing citation.json", flush=True)
-
-    openalex_status = _enrich_with_openalex(scholar_ids) if args.openalex else None
 
     if STAGING_DIR.exists():
         shutil.rmtree(STAGING_DIR)
