@@ -486,7 +486,7 @@ class MultiProfileCliTest(unittest.TestCase):
         self.assertEqual((self.temp_dir / "citation_updated.flag").read_text(), "true")
 
     def test_profile_larger_than_pipe_buffer_does_not_time_out(self):
-        author = self.author("id1", 12)
+        author = self.author("id1", sum(range(600)))
         author["publications"] = [
             {
                 "author_pub_id": f"id1:paper{index}",
@@ -837,6 +837,54 @@ class MultiProfileCliTest(unittest.TestCase):
         summary = (self.temp_dir / "summary.md").read_text(encoding="utf-8")
         self.assertIn("1 badge download(s) failed", summary)
         self.assertIn("| Peer review     | ❌ Failed|", summary)
+
+    def test_inconsistent_total_citations_preserves_previous_data_without_blocking(self):
+        self.temp_dir, _ = self.run_main(
+            "id1,id2",
+            {"id1": self.author("id1", 20), "id2": self.author("id2", 30)},
+        )
+        dist = self.temp_dir / "dist"
+        old_root_all_svg = (dist / "all.svg").read_bytes()
+        github_output = self.temp_dir / "github_output"
+
+        broken_id1 = self.author("id1", 20)
+        broken_id1["citedby"] = 0
+        self.run_main(
+            "id1,id2",
+            {"id1": broken_id1, "id2": self.author("id2", 32)},
+            workdir=self.temp_dir,
+            extra_env={"GITHUB_OUTPUT": str(github_output)},
+        )
+
+        root_data = json.loads((dist / "citation.json").read_text(encoding="utf-8"))
+        id1_data = json.loads((dist / "id1" / "citation.json").read_text(encoding="utf-8"))
+        id2_data = json.loads((dist / "id2" / "citation.json").read_text(encoding="utf-8"))
+        self.assertEqual(root_data["google_scholar"]["total_citations"], 20)
+        self.assertEqual(id1_data["google_scholar"]["total_citations"], 20)
+        self.assertEqual((dist / "all.svg").read_bytes(), old_root_all_svg)
+        self.assertEqual(id2_data["google_scholar"]["total_citations"], 32)
+        self.assertEqual(github_output.read_text(), "blocked=false\n")
+        summary = (self.temp_dir / "summary.md").read_text(encoding="utf-8")
+        self.assertIn("Google Scholar (id1) | ⚠️ Stale", summary)
+        self.assertIn("Unexpected error:", summary)
+
+        # Real profiles with zero citations everywhere must still succeed.
+        zero_empty = self.author("id3", 0)
+        zero_empty["citedby5y"] = 0
+        zero_empty["publications"] = []
+        zero_with_pub = self.author("id4", 0)
+        zero_with_pub["citedby5y"] = 0
+        self.run_main(
+            "id3,id4",
+            {"id3": zero_empty, "id4": zero_with_pub},
+            workdir=self.temp_dir,
+        )
+        id3_data = json.loads((dist / "id3" / "citation.json").read_text(encoding="utf-8"))
+        id4_data = json.loads((dist / "id4" / "citation.json").read_text(encoding="utf-8"))
+        self.assertEqual(id3_data["google_scholar"]["status"], "success")
+        self.assertEqual(id3_data["google_scholar"]["total_citations"], 0)
+        self.assertEqual(id4_data["google_scholar"]["status"], "success")
+        self.assertEqual(id4_data["google_scholar"]["total_citations"], 0)
 
 
 if __name__ == "__main__":

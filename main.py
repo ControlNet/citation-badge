@@ -231,6 +231,15 @@ def generate_scholar_to_dir(
         author = _fill_author_with_timeout(author_seed, profile_timeout_seconds)
         print("Google Scholar profile filled", flush=True)
         total_cite = author["citedby"]
+        max_pub_cite = max(
+            (pub["num_citations"] for pub in author["publications"]),
+            default=0,
+        )
+        if total_cite < max_pub_cite:
+            raise ValueError(
+                f"Inconsistent citation counts: total {total_cite} "
+                f"is lower than highest publication count {max_pub_cite}"
+            )
 
         citation_metadata["google_scholar"]["status"] = "success"
         citation_metadata["google_scholar"]["total_citations"] = total_cite
