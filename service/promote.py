@@ -120,6 +120,13 @@ def _copy_release(staged_run_dir: str, release_dir: str) -> str:
     return release_dir
 
 
+def _ensure_switchable_current_pointer(current_pointer: str) -> None:
+    if os.path.isdir(current_pointer) and not os.path.islink(current_pointer):
+        raise RuntimeError(
+            f"Current release pointer must not be a directory: {current_pointer}"
+        )
+
+
 def _atomic_switch_current(current_pointer: str, release_dir: str) -> None:
     state_dir = os.path.dirname(current_pointer)
     relative_release_target = os.path.relpath(release_dir, start=state_dir)
@@ -128,10 +135,7 @@ def _atomic_switch_current(current_pointer: str, release_dir: str) -> None:
         f".{CURRENT_RELEASE_POINTER}.{uuid.uuid4().hex}.tmp",
     )
 
-    if os.path.isdir(current_pointer) and not os.path.islink(current_pointer):
-        raise RuntimeError(
-            f"Current release pointer must not be a directory: {current_pointer}"
-        )
+    _ensure_switchable_current_pointer(current_pointer)
 
     try:
         os.symlink(relative_release_target, temp_pointer)
@@ -200,8 +204,17 @@ def promote_release(state_dir: str, staged_run_dir: str) -> str:
     if os.path.exists(release_dir):
         raise FileExistsError(f"Release already exists for run id '{run_id}'")
 
+    _ensure_switchable_current_pointer(layout.current_pointer)
     _copy_release(staged_run_dir, release_dir)
-    _atomic_switch_current(layout.current_pointer, release_dir)
+    try:
+        _atomic_switch_current(layout.current_pointer, release_dir)
+    except Exception:
+        active_release = current_release_path(state_dir)
+        if active_release is None or os.path.realpath(
+            active_release
+        ) != os.path.realpath(release_dir):
+            shutil.rmtree(release_dir, ignore_errors=True)
+        raise
     _delete_previous_release(layout, previous_release_dir, release_dir)
     return release_dir
 

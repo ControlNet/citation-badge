@@ -4,7 +4,9 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import service.promote as promote_module
 from service.promote import (
     _is_managed_release,
     current_release_path,
@@ -142,6 +144,55 @@ class PromoteReleaseTest(unittest.TestCase):
         (partial_root / "dist" / "id2" / "all.svg").write_text("<svg>20</svg>", encoding="utf-8")
         (partial_root / "dist" / "citation.json").write_text("{not-json", encoding="utf-8")
         self.assertFalse(validate_staged_release(str(partial_root)))
+
+    def test_promote_removes_orphaned_release_when_pointer_switch_fails(self):
+        # Case 1: existing current pointer is an ordinary directory.
+        state_dir = self.temp_dir / "state-dir-pointer"
+        (state_dir / "current").mkdir(parents=True)
+
+        for idx in (1, 2):
+            staged = self._stage_run(f"orphan-dir-{idx}", idx * 10)
+            with self.assertRaises(RuntimeError):
+                promote_release(str(state_dir), str(staged))
+
+        self.assertEqual(list((state_dir / "releases").iterdir()), [])
+
+        # Case 2: symlink creation fails after the release directory is copied.
+        state_symlink = self.temp_dir / "state-symlink-fail"
+        state_symlink.mkdir()
+        staged_symlink = self._stage_run("orphan-symlink", 30)
+        with patch(
+            "service.promote.os.symlink",
+            side_effect=OSError("Operation not supported"),
+        ):
+            with self.assertRaises(OSError):
+                promote_release(str(state_symlink), str(staged_symlink))
+
+        self.assertEqual(list((state_symlink / "releases").iterdir()), [])
+
+        # Case 3: if the release already became current before an error, keep it.
+        state_switched = self.temp_dir / "state-switched"
+        state_switched.mkdir()
+        staged_switched = self._stage_run("switched-keep", 40)
+        real_switch = promote_module._atomic_switch_current
+
+        def switch_then_raise(current_pointer: str, release_dir: str) -> None:
+            real_switch(current_pointer, release_dir)
+            raise OSError("post-switch failure")
+
+        with patch(
+            "service.promote._atomic_switch_current",
+            side_effect=switch_then_raise,
+        ):
+            with self.assertRaises(OSError):
+                promote_release(str(state_switched), str(staged_switched))
+
+        expected_release = state_switched / "releases" / "switched-keep"
+        self.assertTrue(expected_release.is_dir())
+        self.assertEqual(
+            current_release_path(str(state_switched)),
+            os.path.realpath(str(expected_release)),
+        )
 
 
 if __name__ == "__main__":
