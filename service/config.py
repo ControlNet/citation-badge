@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Any
+
+SCHOLAR_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 
 DEFAULT_APP_HOST = "0.0.0.0"
 DEFAULT_APP_PORT = 8000
@@ -74,7 +77,13 @@ def parse_scholar_ids(raw: str) -> list[str]:
     seen: set[str] = set()
     for scholar_id in raw.split(","):
         scholar_id = scholar_id.strip()
-        if not scholar_id or scholar_id in seen:
+        if not scholar_id:
+            continue
+        if not SCHOLAR_ID_PATTERN.fullmatch(scholar_id):
+            raise ValueError(
+                f"Invalid Google Scholar ID {scholar_id!r}: must match {SCHOLAR_ID_PATTERN.pattern}"
+            )
+        if scholar_id in seen:
             continue
         scholar_ids.append(scholar_id)
         seen.add(scholar_id)
@@ -100,6 +109,7 @@ class Settings:
         self.app_port = _get_env_int("APP_PORT", DEFAULT_APP_PORT)
         self.state_dir = _get_env_str("STATE_DIR", DEFAULT_STATE_DIR)
         self.scholar = _get_env_optional_str("SCHOLAR")
+        parse_scholar_ids(self.scholar)
         self.peer_review = _get_env_optional_str("PEER_REVIEW")
         self.cron_schedule = _get_env_str("CRON_SCHEDULE", DEFAULT_CRON_SCHEDULE)
         self.timezone = _get_env_str("TIMEZONE", DEFAULT_TIMEZONE)
