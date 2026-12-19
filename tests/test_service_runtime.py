@@ -1,9 +1,11 @@
+import http.client
 import json
 import os
 import shutil
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -314,6 +316,117 @@ class ServiceRuntimePreservationTest(unittest.TestCase):
         )
         self.assertEqual(status3["service"]["status"], "ready")
         self.assertEqual(status3["sources"]["google_scholar"]["status"], "success")
+
+    def test_cold_start_first_profile_failure_promotes_secondary_profile_without_root(self):
+        status1 = self._run_refresh(
+            scholar="id1,id2",
+            scenario={
+                "authors": {
+                    "id1": {"error": "parse error"},
+                    "id2": {"citations": 25},
+                }
+            },
+        )
+        self.assertTrue(status1["storage"]["has_data"])
+        self.assertEqual(status1["service"]["status"], "stale")
+        self.assertEqual(status1["sources"]["google_scholar"]["status"], "failed")
+        self.assertIn("id1", status1["sources"]["google_scholar"]["last_error"])
+
+        release1 = current_release_path(str(self.state_dir))
+        assert release1 is not None
+        dist1 = Path(release1) / "dist"
+        self.assertFalse((dist1 / "citation.json").exists())
+        self.assertFalse((dist1 / "all.svg").exists())
+        self.assertFalse((dist1 / "id2_paper.svg").exists())
+        self.assertTrue((dist1 / "id2" / "citation.json").is_file())
+        self.assertTrue((dist1 / "id2" / "all.svg").is_file())
+
+        with patch.dict(
+            os.environ,
+            {
+                "APP_HOST": "127.0.0.1",
+                "APP_PORT": "0",
+                "STATE_DIR": str(self.state_dir),
+                "SCHOLAR": "id1,id2",
+                "REFRESH_ON_STARTUP": "false",
+            },
+            clear=True,
+        ):
+            server = CitationServiceHTTPServer(Settings())
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        try:
+            port = server.server_address[1]
+
+            def get(path: str) -> tuple[int, bytes]:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("GET", path)
+                    resp = conn.getresponse()
+                    return resp.status, resp.read()
+                finally:
+                    conn.close()
+
+            code, body = get("/id2/citation.json")
+            self.assertEqual(code, 200)
+            self.assertEqual(
+                json.loads(body.decode("utf-8"))["google_scholar"]["total_citations"],
+                25,
+            )
+            self.assertEqual(get("/id2/all.svg")[0], 200)
+            self.assertEqual(get("/id2/id2_paper.svg")[0], 200)
+            self.assertEqual(get("/citation.json")[0], 503)
+            self.assertEqual(get("/all.svg")[0], 404)
+            self.assertEqual(get("/id2_paper.svg")[0], 404)
+            self.assertEqual(get("/id1/citation.json")[0], 404)
+
+            status2 = self._run_refresh(
+                scholar="id1,id2",
+                scenario={
+                    "authors": {
+                        "id1": {"error": "parse error"},
+                        "id2": {"citations": 30},
+                    }
+                },
+            )
+            self.assertEqual(status2["service"]["status"], "stale")
+            code, body = get("/id2/citation.json")
+            self.assertEqual(code, 200)
+            self.assertEqual(
+                json.loads(body.decode("utf-8"))["google_scholar"]["total_citations"],
+                30,
+            )
+            self.assertEqual(get("/citation.json")[0], 503)
+            self.assertEqual(get("/all.svg")[0], 404)
+
+            status3 = self._run_refresh(
+                scholar="id1,id2",
+                scenario={
+                    "authors": {
+                        "id1": {"citations": 12},
+                        "id2": {"citations": 31},
+                    }
+                },
+            )
+            self.assertEqual(status3["service"]["status"], "ready")
+            self.assertEqual(status3["sources"]["google_scholar"]["status"], "success")
+            code, body = get("/citation.json")
+            self.assertEqual(code, 200)
+            self.assertEqual(
+                json.loads(body.decode("utf-8"))["google_scholar"]["total_citations"],
+                12,
+            )
+            self.assertEqual(get("/all.svg")[0], 200)
+            code, body = get("/id2/citation.json")
+            self.assertEqual(code, 200)
+            self.assertEqual(
+                json.loads(body.decode("utf-8"))["google_scholar"]["total_citations"],
+                31,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+            server_thread.join(timeout=2)
 
     def test_promotion_failure_does_not_record_sources_as_successful(self):
         with patch(

@@ -10,6 +10,7 @@ import tempfile
 import uuid
 from typing import Any
 
+from .config import SCHOLAR_ID_PATTERN
 from .storage import CURRENT_RELEASE_POINTER, get_state_layout
 
 DIST_DIRNAME = "dist"
@@ -23,6 +24,58 @@ def staged_dist_path(staged_run_dir: str) -> str:
     return os.path.join(os.path.abspath(os.fspath(staged_run_dir)), DIST_DIRNAME)
 
 
+def _has_valid_artifact_dir(directory: str, *, require_success: bool = False) -> bool:
+    if not os.path.isdir(directory):
+        return False
+
+    for filename in REQUIRED_DIST_FILENAMES:
+        if not os.path.isfile(os.path.join(directory, filename)):
+            return False
+
+    citation_json_path = os.path.join(directory, "citation.json")
+    try:
+        with open(citation_json_path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return False
+
+    if not isinstance(payload, dict):
+        return False
+
+    if require_success:
+        google_scholar = payload.get("google_scholar")
+        if (
+            not isinstance(google_scholar, dict)
+            or str(google_scholar.get("status", "")).strip().lower() != "success"
+        ):
+            return False
+
+    return True
+
+
+def _has_any_root_artifact(dist_dir: str) -> bool:
+    return any(
+        os.path.lexists(os.path.join(dist_dir, filename))
+        for filename in REQUIRED_DIST_FILENAMES
+    )
+
+
+def _has_valid_profile_dir(dist_dir: str) -> bool:
+    try:
+        entries = list(os.scandir(dist_dir))
+    except OSError:
+        return False
+
+    for entry in entries:
+        if not SCHOLAR_ID_PATTERN.fullmatch(entry.name):
+            continue
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        if _has_valid_artifact_dir(entry.path, require_success=True):
+            return True
+    return False
+
+
 def validate_staged_release(staged_run_dir: str) -> bool:
     """Return True only when the staged run contains promotable public artifacts."""
 
@@ -30,18 +83,13 @@ def validate_staged_release(staged_run_dir: str) -> bool:
     if not os.path.isdir(dist_dir):
         return False
 
-    for filename in REQUIRED_DIST_FILENAMES:
-        if not os.path.isfile(os.path.join(dist_dir, filename)):
-            return False
+    if _has_valid_artifact_dir(dist_dir):
+        return True
 
-    citation_json_path = os.path.join(dist_dir, "citation.json")
-    try:
-        with open(citation_json_path, "r", encoding="utf-8") as handle:
-            json.load(handle)
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+    if _has_any_root_artifact(dist_dir):
         return False
 
-    return True
+    return _has_valid_profile_dir(dist_dir)
 
 
 def _resolve_run_id(staged_run_dir: str) -> str:
@@ -144,7 +192,7 @@ def promote_release(state_dir: str, staged_run_dir: str) -> str:
 
     if not validate_staged_release(staged_run_dir):
         raise ValueError(
-            "Staged release is incomplete; expected dist/citation.json and dist/all.svg"
+            "Staged release is incomplete; expected valid root artifacts or a complete profile directory"
         )
 
     run_id = _resolve_run_id(staged_run_dir)

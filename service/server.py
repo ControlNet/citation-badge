@@ -536,7 +536,7 @@ class ServiceRuntime:
                 raise RuntimeError(_worker_failure_message(RuntimeError(), completed))
             if not validate_staged_release(staged_run_dir):
                 raise ValueError(
-                    "Staged release is incomplete; expected dist/citation.json and dist/all.svg"
+                    "Staged release is incomplete; expected valid root artifacts or a complete profile directory"
                 )
 
             post_snapshot = _snapshot_dist(staged_dist_dir, scholar_ids)

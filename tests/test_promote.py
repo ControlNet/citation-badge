@@ -5,7 +5,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from service.promote import _is_managed_release, current_release_path, promote_release
+from service.promote import (
+    _is_managed_release,
+    current_release_path,
+    promote_release,
+    validate_staged_release,
+)
 
 
 class PromoteReleaseTest(unittest.TestCase):
@@ -84,6 +89,59 @@ class PromoteReleaseTest(unittest.TestCase):
                 str(real_state / "releases"),
             )
         )
+
+
+    def test_validate_staged_release_accepts_complete_profile_only_release_and_rejects_broken_ones(self):
+        # Complete successful secondary profile without root is valid.
+        valid_profile_only = self.temp_dir / "profile-only-ok"
+        profile_dir = valid_profile_only / "dist" / "id2"
+        profile_dir.mkdir(parents=True)
+        (profile_dir / "citation.json").write_text(
+            json.dumps({"google_scholar": {"status": "success", "total_citations": 20}}),
+            encoding="utf-8",
+        )
+        (profile_dir / "all.svg").write_text("<svg>20</svg>", encoding="utf-8")
+        self.assertTrue(validate_staged_release(str(valid_profile_only)))
+
+        # Missing all.svg in profile directory is rejected.
+        missing_svg = self.temp_dir / "profile-missing-svg"
+        (missing_svg / "dist" / "id2").mkdir(parents=True)
+        (missing_svg / "dist" / "id2" / "citation.json").write_text(
+            json.dumps({"google_scholar": {"status": "success", "total_citations": 20}}),
+            encoding="utf-8",
+        )
+        self.assertFalse(validate_staged_release(str(missing_svg)))
+
+        # Failed profile status is rejected.
+        failed_profile = self.temp_dir / "profile-failed-status"
+        (failed_profile / "dist" / "id2").mkdir(parents=True)
+        (failed_profile / "dist" / "id2" / "citation.json").write_text(
+            json.dumps({"google_scholar": {"status": "failed", "total_citations": 0}}),
+            encoding="utf-8",
+        )
+        (failed_profile / "dist" / "id2" / "all.svg").write_text("<svg>0</svg>", encoding="utf-8")
+        self.assertFalse(validate_staged_release(str(failed_profile)))
+
+        # Hidden directory like .staging does not count as a valid profile.
+        hidden_dir = self.temp_dir / "hidden-dir"
+        (hidden_dir / "dist" / ".staging").mkdir(parents=True)
+        (hidden_dir / "dist" / ".staging" / "citation.json").write_text(
+            json.dumps({"google_scholar": {"status": "success", "total_citations": 20}}),
+            encoding="utf-8",
+        )
+        (hidden_dir / "dist" / ".staging" / "all.svg").write_text("<svg>20</svg>", encoding="utf-8")
+        self.assertFalse(validate_staged_release(str(hidden_dir)))
+
+        # Partial or corrupt root artifacts are rejected even if a valid profile exists.
+        partial_root = self.temp_dir / "partial-root"
+        (partial_root / "dist" / "id2").mkdir(parents=True)
+        (partial_root / "dist" / "id2" / "citation.json").write_text(
+            json.dumps({"google_scholar": {"status": "success", "total_citations": 20}}),
+            encoding="utf-8",
+        )
+        (partial_root / "dist" / "id2" / "all.svg").write_text("<svg>20</svg>", encoding="utf-8")
+        (partial_root / "dist" / "citation.json").write_text("{not-json", encoding="utf-8")
+        self.assertFalse(validate_staged_release(str(partial_root)))
 
 
 if __name__ == "__main__":
