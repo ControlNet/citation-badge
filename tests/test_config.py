@@ -1,10 +1,42 @@
+import ast
 import os
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from service.config import Settings, parse_scholar_ids
+import service.config as service_config
+from service.config import (
+    DEFAULT_PROFILE_OVERHEAD_SECONDS,
+    DEFAULT_PROFILE_TIMEOUT_SECONDS,
+    DEFAULT_WORKER_TIMEOUT_SECONDS,
+    Settings,
+    parse_scholar_ids,
+)
 from service.state import empty_status
 from service.worker import PROFILE_TIMEOUT_SECONDS
+
+MAIN_PATH = Path(__file__).resolve().parents[1] / "main.py"
+
+
+def _read_main_int_constant(name: str) -> int:
+    tree = ast.parse(MAIN_PATH.read_text(encoding="utf-8"), filename=str(MAIN_PATH))
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == name:
+                    value = ast.literal_eval(node.value)
+                    assert isinstance(value, int)
+                    return value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == name
+            and node.value is not None
+        ):
+            value = ast.literal_eval(node.value)
+            assert isinstance(value, int)
+            return value
+    raise AssertionError(f"Constant {name} not found in {MAIN_PATH}")
 
 
 class SettingsTest(unittest.TestCase):
@@ -94,6 +126,37 @@ class SettingsTest(unittest.TestCase):
             two_profiles_dedup.worker_timeout_seconds,
         )
         self.assertGreater(no_profiles.worker_timeout_seconds, PROFILE_TIMEOUT_SECONDS)
+
+    def test_default_badge_budget_matches_main_source(self):
+        main_badge_budget = _read_main_int_constant("BADGE_BUDGET_SECONDS")
+        self.assertEqual(
+            getattr(service_config, "DEFAULT_BADGE_BUDGET_SECONDS", None),
+            main_badge_budget,
+        )
+
+    def test_default_worker_timeout_includes_badge_budget_once(self):
+        main_badge_budget = _read_main_int_constant("BADGE_BUDGET_SECONDS")
+        with patch.dict(os.environ, {"SCHOLAR": "id1"}, clear=True):
+            one_profile = Settings()
+        with patch.dict(os.environ, {"SCHOLAR": "id1,id2"}, clear=True):
+            two_profiles = Settings()
+
+        self.assertGreater(
+            one_profile.worker_timeout_seconds,
+            PROFILE_TIMEOUT_SECONDS + main_badge_budget,
+        )
+        self.assertGreater(
+            two_profiles.worker_timeout_seconds,
+            2 * PROFILE_TIMEOUT_SECONDS + main_badge_budget,
+        )
+        self.assertEqual(
+            two_profiles.worker_timeout_seconds - one_profile.worker_timeout_seconds,
+            DEFAULT_PROFILE_TIMEOUT_SECONDS + DEFAULT_PROFILE_OVERHEAD_SECONDS,
+        )
+        self.assertEqual(
+            one_profile.worker_timeout_seconds,
+            DEFAULT_WORKER_TIMEOUT_SECONDS,
+        )
 
     def test_worker_timeout_env_override_takes_precedence(self):
         with patch.dict(
