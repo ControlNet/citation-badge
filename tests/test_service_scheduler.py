@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import os
 import shutil
 import tempfile
@@ -8,7 +9,7 @@ from typing import Any
 from unittest.mock import patch
 
 from service.config import Settings
-from service.scheduler import OverlapGuard, ServiceScheduler
+from service.scheduler import JOB_ID, OverlapGuard, ServiceScheduler, build_scheduler
 from service.server import CitationServiceHTTPServer, _RefreshEvaluation
 from service.storage import ensure_state_layout, safe_load_status
 
@@ -155,6 +156,72 @@ class ServiceStatusConcurrencyTest(unittest.TestCase):
                 scheduler._execute_refresh("schedule")
 
         self.assertFalse(guard.locked())
+
+
+class CronWeekdayMappingTest(unittest.TestCase):
+    def _weekdays_in_week(self, cron_schedule: str) -> set[int]:
+        scheduler = build_scheduler(cron_schedule, "UTC")
+        job = scheduler.get_job(JOB_ID)
+        assert job is not None
+        trigger = job.trigger
+
+        week_start = datetime(2026, 12, 13, 0, 0, tzinfo=timezone.utc)  # Sunday
+        week_end = week_start + timedelta(days=7)
+        fired_weekdays: set[int] = set()
+        cursor = week_start
+        while True:
+            nxt = trigger.get_next_fire_time(None, cursor)
+            if nxt is None or nxt >= week_end:
+                break
+            fired_weekdays.add(nxt.weekday())
+            cursor = nxt + timedelta(seconds=1)
+        return fired_weekdays
+
+    def test_numeric_cron_weekdays_use_standard_sunday_zero_numbering(self):
+        cases = [
+            ("0 9 * * 0", {6}),
+            ("0 9 * * 7", {6}),
+            ("0 9 * * 1", {0}),
+            ("0 9 * * 6", {5}),
+            ("0 9 * * 1-5", {0, 1, 2, 3, 4}),
+            ("0 9 * * 0-2", {6, 0, 1}),
+            ("0 9 * * 5-7", {4, 5, 6}),
+            ("0 9 * * 0-7", {0, 1, 2, 3, 4, 5, 6}),
+            ("0 9 * * 0,3,6", {6, 2, 5}),
+            ("0 9 * * 0-4/2", {6, 1, 3}),
+            ("0 9 * * 0-2,fri,7", {6, 0, 1, 4}),
+        ]
+        for cron_schedule, expected_weekdays in cases:
+            with self.subTest(cron_schedule=cron_schedule):
+                self.assertEqual(
+                    self._weekdays_in_week(cron_schedule),
+                    expected_weekdays,
+                )
+
+    def test_named_and_wildcard_cron_weekdays_pass_through_unchanged(self):
+        cases = [
+            ("0 9 * * *", {0, 1, 2, 3, 4, 5, 6}),
+            ("0 9 * * sun", {6}),
+            ("0 9 * * MON-FRI", {0, 1, 2, 3, 4}),
+            ("0 9 * * mon,wed,fri", {0, 2, 4}),
+        ]
+        for cron_schedule, expected_weekdays in cases:
+            with self.subTest(cron_schedule=cron_schedule):
+                self.assertEqual(
+                    self._weekdays_in_week(cron_schedule),
+                    expected_weekdays,
+                )
+
+    def test_invalid_numeric_cron_weekdays_raise_value_error(self):
+        for cron_schedule in (
+            "0 9 * * 8",
+            "0 9 * * 0-8",
+            "0 9 * * 5-1",
+            "0 9 * * 1-5/0",
+        ):
+            with self.subTest(cron_schedule=cron_schedule):
+                with self.assertRaises(ValueError):
+                    build_scheduler(cron_schedule, "UTC")
 
 
 if __name__ == "__main__":

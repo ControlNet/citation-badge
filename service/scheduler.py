@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import datetime, timezone
 import logging
+import re
 import threading
 from typing import Any
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -18,6 +19,19 @@ from .storage import safe_load_status, save_status
 JOB_ID = "citation-refresh"
 _UNSET = object()
 _LOGGER = logging.getLogger("citation_badge.service")
+_CRON_WEEKDAY_NAMES = {
+    0: "sun",
+    1: "mon",
+    2: "tue",
+    3: "wed",
+    4: "thu",
+    5: "fri",
+    6: "sat",
+    7: "sun",
+}
+_NUMERIC_WEEKDAY_PART = re.compile(
+    r"^(?P<first>\d+)(?:-(?P<last>\d+))?(?:/(?P<step>\d+))?$"
+)
 
 RefreshCallback = Callable[[str], Any]
 ShutdownCallback = Callable[[], Any]
@@ -60,6 +74,62 @@ def _serialize_datetime(value: datetime | None) -> str | None:
     return value.isoformat()
 
 
+def _translate_cron_day_of_week(day_of_week: str) -> str:
+    """Translate standard cron numeric weekdays (0/7=Sun, 1=Mon) to APScheduler names."""
+
+    translated: list[str] = []
+    for part in day_of_week.split(","):
+        match = _NUMERIC_WEEKDAY_PART.fullmatch(part)
+        if match is None:
+            translated.append(part)
+            continue
+
+        first = int(match.group("first"))
+        last_raw = match.group("last")
+        step_raw = match.group("step")
+
+        if first not in _CRON_WEEKDAY_NAMES:
+            raise ValueError(f"Invalid cron day-of-week value: {part!r}")
+
+        if step_raw is not None:
+            step = int(step_raw)
+            if step <= 0:
+                raise ValueError(f"Cron day-of-week step must be positive: {part!r}")
+        else:
+            step = 1
+
+        if last_raw is None:
+            if step_raw is None:
+                translated.append(_CRON_WEEKDAY_NAMES[first])
+                continue
+            last = 7 if first == 7 else 6
+        else:
+            last = int(last_raw)
+            if last not in _CRON_WEEKDAY_NAMES:
+                raise ValueError(f"Invalid cron day-of-week value: {part!r}")
+            if first > last:
+                raise ValueError(
+                    f"Cron day-of-week range start exceeds end: {part!r}"
+                )
+
+        seen_in_range: set[str] = set()
+        for day in range(first, last + 1, step):
+            name = _CRON_WEEKDAY_NAMES[day]
+            if name not in seen_in_range:
+                seen_in_range.add(name)
+                translated.append(name)
+
+    return ",".join(translated)
+
+
+def _normalize_crontab(cron_schedule: str) -> str:
+    fields = cron_schedule.split()
+    if len(fields) != 5:
+        return cron_schedule
+    fields[4] = _translate_cron_day_of_week(fields[4])
+    return " ".join(fields)
+
+
 def build_scheduler(
     cron_schedule: str,
     timezone_name: str,
@@ -70,7 +140,10 @@ def build_scheduler(
     scheduler = BackgroundScheduler(timezone=timezone_name, daemon=True)
     scheduler.add_job(
         job or (lambda: None),
-        trigger=CronTrigger.from_crontab(cron_schedule, timezone=timezone_name),
+        trigger=CronTrigger.from_crontab(
+            _normalize_crontab(cron_schedule),
+            timezone=timezone_name,
+        ),
         id=JOB_ID,
         replace_existing=True,
         coalesce=False,
