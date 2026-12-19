@@ -584,14 +584,23 @@ class ServiceRuntime:
                 if isinstance(error, WorkerShutdownError)
                 else self._failure_service_status()
             )
-            self._write_terminal_status(
-                service_status=service_status,
-                previous_status=previous_status,
-                attempted_at=attempted_at,
-                finished_at=_timestamp_now(),
-                citation_payload=None,
-                fallback_error=failure_message,
-            )
+            try:
+                self._write_terminal_status(
+                    service_status=service_status,
+                    previous_status=previous_status,
+                    attempted_at=attempted_at,
+                    finished_at=_timestamp_now(),
+                    citation_payload=None,
+                    fallback_error=failure_message,
+                )
+            except Exception as status_error:
+                if not isinstance(error, WorkerShutdownError):
+                    raise
+                _LOGGER.warning(
+                    "failed to persist shutdown status: trigger=%s error=%s",
+                    trigger_reason,
+                    status_error,
+                )
             _LOGGER.warning(
                 "refresh failed: trigger=%s service_status=%s error=%s",
                 trigger_reason,
@@ -615,22 +624,28 @@ class ServiceRuntime:
             stop_event = self._active_worker_stop_event
             process = self._active_worker_process
 
-        with self.status_lock:
-            payload = self._load_status()
-            payload["service"]["status"] = "stopping"
-            self._save_status(payload)
+        try:
+            with self.status_lock:
+                payload = self._load_status()
+                payload["service"]["status"] = "stopping"
+                self._save_status(payload)
+        except Exception as error:
+            _LOGGER.warning(
+                "failed to persist stopping status during shutdown: error=%s",
+                error,
+            )
+        finally:
+            _LOGGER.info(
+                "worker shutdown requested: active_worker=%s",
+                process is not None and process.poll() is None,
+            )
 
-        _LOGGER.info(
-            "worker shutdown requested: active_worker=%s",
-            process is not None and process.poll() is None,
-        )
+            if stop_event is not None:
+                stop_event.set()
+            if process is not None and process.poll() is None:
+                terminate_worker_process(process)
 
-        if stop_event is not None:
-            stop_event.set()
-        if process is not None and process.poll() is None:
-            terminate_worker_process(process)
-
-        self._refresh_idle.wait(timeout=_SHUTDOWN_WAIT_SECONDS)
+            self._refresh_idle.wait(timeout=_SHUTDOWN_WAIT_SECONDS)
 
     def _seed_staged_dist(self, staged_dist_dir: str) -> None:
         previous_release_dir = current_release_path(self.settings.state_dir)
@@ -992,8 +1007,10 @@ class CitationServiceHTTPServer(ThreadingHTTPServer):
         _LOGGER.info("service background services stopped")
 
     def server_close(self) -> None:
-        self.stop_background_services()
-        super().server_close()
+        try:
+            self.stop_background_services()
+        finally:
+            super().server_close()
         _LOGGER.info("service server closed")
 
 
@@ -1224,8 +1241,10 @@ def create_server(
 
 def _request_shutdown(server: CitationServiceHTTPServer) -> None:
     _LOGGER.info("service shutdown requested")
-    server.stop_background_services()
-    server.shutdown()
+    try:
+        server.stop_background_services()
+    finally:
+        server.shutdown()
 
 
 def _install_signal_handlers(

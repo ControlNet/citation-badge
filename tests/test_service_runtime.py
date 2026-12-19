@@ -14,7 +14,11 @@ from unittest.mock import patch
 
 from service.config import Settings
 from service.promote import current_release_path
-from service.server import CitationServiceHTTPServer, ServiceRuntime
+from service.server import (
+    CitationServiceHTTPServer,
+    ServiceRuntime,
+    _request_shutdown,
+)
 from service.storage import ensure_state_layout, safe_load_status
 
 
@@ -580,6 +584,97 @@ class ServiceRuntimePreservationTest(unittest.TestCase):
             if entry.name.startswith(".staged-refresh-")
         ]
         self.assertEqual(leftovers, [])
+
+    def test_shutdown_signals_worker_and_stops_http_server_when_status_write_fails(self):
+        started_marker = self.temp_dir / "ro_worker.started"
+        hanging_worker = self.temp_dir / "ro_hanging_worker.py"
+        hanging_worker.write_text(
+            textwrap.dedent(
+                f"""
+                import time
+
+                with open({str(started_marker)!r}, "w", encoding="utf-8") as handle:
+                    handle.write("started")
+                time.sleep(10)
+                """
+            ),
+            encoding="utf-8",
+        )
+
+        env = {
+            "APP_HOST": "127.0.0.1",
+            "APP_PORT": "0",
+            "STATE_DIR": str(self.state_dir),
+            "SCHOLAR": "id1",
+            "REFRESH_ON_STARTUP": "true",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            settings = Settings()
+
+        server = CitationServiceHTTPServer(
+            settings,
+            worker_python_executable=sys.executable,
+            worker_script_path=str(hanging_worker),
+        )
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        server.start_background_services()
+
+        deadline = time.monotonic() + 5.0
+        while not started_marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(started_marker.exists(), "worker should have started")
+
+        stop_event = server.runtime._active_worker_stop_event
+        process = server.runtime._active_worker_process
+        self.assertIsNotNone(stop_event)
+        self.assertIsNotNone(process)
+        assert stop_event is not None and process is not None
+        self.assertIsNone(process.poll())
+
+        with (
+            patch("service.storage.save_status", side_effect=OSError("Read-only file system")),
+            patch("service.scheduler.save_status", side_effect=OSError("Read-only file system")),
+        ):
+            _request_shutdown(server)
+
+        server_thread.join(timeout=3.0)
+        self.assertTrue(stop_event.is_set(), "worker stop event should be set")
+        self.assertIsNotNone(process.poll(), "worker process should have exited")
+        self.assertFalse(
+            server_thread.is_alive(),
+            "HTTP server should have shut down even when status write failed",
+        )
+
+    def test_request_shutdown_stops_http_server_even_if_background_shutdown_raises(self):
+        env = {
+            "APP_HOST": "127.0.0.1",
+            "APP_PORT": "0",
+            "STATE_DIR": str(self.state_dir),
+            "SCHOLAR": "id1",
+            "REFRESH_ON_STARTUP": "false",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            settings = Settings()
+
+        server = CitationServiceHTTPServer(settings)
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        with patch.object(
+            server,
+            "stop_background_services",
+            side_effect=RuntimeError("unexpected background failure"),
+        ):
+            with self.assertRaises(RuntimeError):
+                _request_shutdown(server)
+
+        server_thread.join(timeout=3.0)
+        self.assertFalse(server_thread.is_alive())
 
     def test_startup_cleans_up_orphaned_staged_refresh_dirs(self):
         orphan1 = self.state_dir / ".staged-refresh-orphan1"

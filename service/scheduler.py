@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime, timezone
+import logging
 import threading
 from typing import Any
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -16,6 +17,7 @@ from .storage import safe_load_status, save_status
 
 JOB_ID = "citation-refresh"
 _UNSET = object()
+_LOGGER = logging.getLogger("citation_badge.service")
 
 RefreshCallback = Callable[[str], Any]
 ShutdownCallback = Callable[[], Any]
@@ -144,10 +146,17 @@ class ServiceScheduler:
         except SchedulerNotRunningError:
             pass
 
-        if self._shutdown_callback is not None:
-            self._shutdown_callback()
-
-        self._write_schedule_status(next_run_at=None)
+        try:
+            if self._shutdown_callback is not None:
+                self._shutdown_callback()
+        finally:
+            try:
+                self._write_schedule_status(next_run_at=None)
+            except Exception as error:
+                _LOGGER.warning(
+                    "failed to persist schedule status during shutdown: error=%s",
+                    error,
+                )
 
     def _run_startup_refresh(self) -> None:
         try:
