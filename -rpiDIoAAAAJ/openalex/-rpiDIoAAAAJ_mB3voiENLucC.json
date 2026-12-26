@@ -1,0 +1,21 @@
+{
+  "status": "matched",
+  "author_pub_id": "-rpiDIoAAAAJ:mB3voiENLucC",
+  "scholar_title": "Pavlok-Nudge: A Closed-Loop Framework for Real-Time Snore Detection and Wearable Feedback",
+  "fetched_at": "2026-12-04T09:17:26.730186+00:00",
+  "openalex_id": "https://openalex.org/W7239816880",
+  "doi": "https://doi.org/10.1109/smc63593.2026.11788130",
+  "title": "Pavlok-Nudge: A Closed-Loop Framework for Real-Time Snore Detection and Wearable Feedback",
+  "publication_date": "2026-10-01",
+  "publication_year": 2026,
+  "authors": [
+    "Md Rakibul Hasan",
+    "Shreya Ghosh",
+    "Pradyumna Agrawal",
+    "Zhixi Cai",
+    "Abhinav Dhall",
+    "Tom Gedeon"
+  ],
+  "venue": "Conference proceedings/Conference proceedings - IEEE International Conference on Systems, Man, and Cybernetics",
+  "type": "conference-paper"
+}
